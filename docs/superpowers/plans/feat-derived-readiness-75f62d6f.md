@@ -508,7 +508,7 @@ from .errors import (
 
 and in `__all__` add `"RunStatusError",` directly after `"RunStatus",` (that keeps the list sorted):
 
-```python
+```text
     "RunStatus",
     "RunStatusError",
     "TaskRegistry",
