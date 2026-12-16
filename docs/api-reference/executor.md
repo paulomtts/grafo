@@ -323,6 +323,36 @@ async def pause_and_resume(executor: TreeExecutor) -> None:
     await executor.resume()
 ```
 
+**Pausing from inside a node:** a node can also pause the run with `raise grafo.Pause()`, from its coroutine or from one of its hooks. `Pause` is control flow, not an error.
+
+- The run pauses as with `pause()`, but the `pause_requested` event has `data == {"by": <node uuid>}`. Nothing is added to `executor.errors`.
+- The node that raised `Pause` is not done: it goes back to `READY` with no result, and its children are not queued. `resume()` runs it again from its start.
+- A yielding node keeps the chunks it yielded before the `Pause`; they stay in the results. Its stream ends there, and its output is not forwarded.
+- If the run is already pausing, no second `pause_requested` is appended. After `stop_tree()`, the run still ends `CANCELLED`.
+
+```python
+from grafo import Node, Pause, RunStatus, TreeExecutor
+
+approved = {"value": False}
+
+
+async def wait_for_approval() -> str:
+    if not approved["value"]:
+        raise Pause()  # this node runs again on resume()
+    return "approved"
+
+
+async def pause_from_a_node() -> None:
+    executor = TreeExecutor(roots=[Node(wait_for_approval, uuid="approval")])
+    await executor.run()
+    assert executor.status is RunStatus.PAUSED
+    assert executor.events[-2].data == {"by": "approval"}
+
+    approved["value"] = True
+    await executor.resume()
+    assert executor.status is RunStatus.COMPLETED
+```
+
 ### stop_tree
 
 ```python
