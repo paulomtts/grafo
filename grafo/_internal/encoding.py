@@ -51,20 +51,33 @@ def _is_reserved_marker(value: dict[Any, Any]) -> bool:
     return len(value) == 1 and next(iter(value)) in _RESERVED_KEYS
 
 
-def encode(value: Any, *, codec: Codec | None = None) -> Any:
+def encode(
+    value: Any, *, codec: Codec | None = None, found: list[Node] | None = None
+) -> Any:
     """
     Return a JSON-safe copy of `value`.
+
+    If `found` is a list, each `Node` met while encoding (also one a lambda
+    returns) is appended to it, in the order it is met.
 
     :raises UnserializableValueError: if a value cannot be encoded; `err.path`
         names its position, starting at `$`.
     """
-    return _encode(value, _ROOT, codec, set())
+    return _encode(value, _ROOT, codec, set(), found)
 
 
-def _encode(value: Any, path: str, codec: Codec | None, stack: set[int]) -> Any:
+def _encode(
+    value: Any,
+    path: str,
+    codec: Codec | None,
+    stack: set[int],
+    found: list[Node] | None,
+) -> Any:
     if _is_plain_scalar(value):
         return value
     if isinstance(value, Node):
+        if found is not None:
+            found.append(value)
         return {NODE_KEY: value.uuid}
     if _is_lambda(value):
         try:
@@ -81,7 +94,7 @@ def _encode(value: Any, path: str, codec: Codec | None, stack: set[int]) -> Any:
                 f"type 'function' (another lambda), which is not called again.",
                 path=path,
             )
-        return _encode(result, path, codec, stack)
+        return _encode(result, path, codec, stack, found)
     if type(value) in (list, tuple, dict):
         if id(value) in stack:
             raise UnserializableValueError(
@@ -92,9 +105,9 @@ def _encode(value: Any, path: str, codec: Codec | None, stack: set[int]) -> Any:
         stack.add(id(value))
         try:
             if type(value) is dict:
-                return _encode_dict(value, path, codec, stack)
+                return _encode_dict(value, path, codec, stack, found)
             return [
-                _encode(item, f"{path}[{index}]", codec, stack)
+                _encode(item, f"{path}[{index}]", codec, stack, found)
                 for index, item in enumerate(value)
             ]
         finally:
@@ -109,7 +122,11 @@ def _encode(value: Any, path: str, codec: Codec | None, stack: set[int]) -> Any:
 
 
 def _encode_dict(
-    value: dict[Any, Any], path: str, codec: Codec | None, stack: set[int]
+    value: dict[Any, Any],
+    path: str,
+    codec: Codec | None,
+    stack: set[int],
+    found: list[Node] | None,
 ) -> dict[str, Any]:
     for key in value:
         if type(key) is not str:
@@ -125,7 +142,7 @@ def _encode_dict(
             path=path,
         )
     return {
-        key: _encode(item, f"{path}[{key!r}]", codec, stack)
+        key: _encode(item, f"{path}[{key!r}]", codec, stack, found)
         for key, item in value.items()
     }
 

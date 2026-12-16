@@ -2,6 +2,8 @@ import asyncio
 import asyncio.log
 import inspect
 import time
+import traceback
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -9,11 +11,105 @@ from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 from grafo._internal import logger
+from grafo._internal.encoding import Codec, encode
 
 from .components import Chunk, Node
-from .state import Event, NodeStatus, RunStatus
+from .registry import HookRegistry, TaskRegistry
+from .state import (
+    EdgeState,
+    ErrorState,
+    Event,
+    HookState,
+    NodeState,
+    NodeStatus,
+    RunState,
+    RunStatus,
+)
 
 N = TypeVar("N")
+
+
+_NODE_HOOK_SLOTS = ("on_connect", "on_disconnect", "on_before_run", "on_after_run")
+
+
+def _save_value(
+    uuid: str, slot: str, value: Any, codec: Codec | None, found: list[Node]
+) -> Any:
+    """
+    Encodes one value of node `uuid`. Appends each Node met to `found`.
+    """
+    return encode(value, codec=codec, found=found)
+
+
+def _save_hook(
+    uuid: str,
+    slot: str,
+    prop: tuple[Callable[..., Any], dict[str, Any] | None] | None,
+    codec: Codec | None,
+    found: list[Node],
+) -> HookState | None:
+    """
+    Saves one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or None.
+    """
+    if prop is None:
+        return None
+    callback, fixed_kwargs = prop
+    name = HookRegistry.name_of(callback)
+    kwargs = _save_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found)
+    return HookState(hook=name, kwargs=kwargs)
+
+
+def _save_node(
+    node: Node, codec: Codec | None, found: list[Node]
+) -> tuple[NodeState, list[EdgeState]]:
+    """
+    Saves one node and the edges to its children, slot by slot in the
+    order `coroutine`, `kwargs`, `output`, node hooks, forward hooks.
+    Appends each Node met while encoding to `found`.
+    """
+    uuid = node.uuid
+    task_name = TaskRegistry.name_of(node.coroutine)
+    kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found)
+    if inspect.isasyncgenfunction(node.coroutine):
+        output = node._aggregated_output
+    else:
+        output = node._output
+    saved_output = _save_value(uuid, "output", output, codec, found)
+    hooks = {
+        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found)
+        for slot in _NODE_HOOK_SLOTS
+    }
+    edges = []
+    for child in node.children:
+        forward = None
+        on_before_forward = None
+        if child.uuid in node._forward_map:
+            forward, prop = node._forward_map[child.uuid]
+            slot = f"on_before_forward[{child.uuid!r}]"
+            on_before_forward = _save_hook(uuid, slot, prop, codec, found)
+        edges.append(
+            EdgeState(
+                parent=uuid,
+                child=child.uuid,
+                forward=forward,
+                on_before_forward=on_before_forward,
+            )
+        )
+    status = node.status
+    if status is NodeStatus.RUNNING:
+        status = NodeStatus.READY  # ? REASON: a running node runs again from its start
+    state = NodeState(
+        task=task_name,
+        status=status,
+        runs=node.runs,
+        level=node.metadata.level,
+        timeout=node._timeout,
+        kwargs=kwargs,
+        output=saved_output,
+        runtime=float(node.metadata.runtime),
+        **hooks,
+    )
+    return state, edges
 
 
 class TreeExecutor(Generic[N]):
@@ -50,6 +146,9 @@ class TreeExecutor(Generic[N]):
         self._busy = 0  # ? REASON: workers currently inside node.run(), never removable
         self._output: list[Node[N]] = []
         self._errors = []
+        # ? REASON: (error, uuid of the node whose run raised it), so snapshot()
+        # can name the node of each error in `errors`.
+        self._error_nodes: list[tuple[Exception, str]] = []
 
         self._queue = asyncio.Queue()
         self._enqueued_nodes = set()  # ? REASON: avoid duplicate nodes being enqueued
@@ -166,6 +265,68 @@ class TreeExecutor(Generic[N]):
         """Reads the clock and appends one event."""
         self.__append(self.__stamp(), kind, node, data)
 
+    def __error_node(self, error: Exception) -> str | None:
+        """The uuid of the node whose run raised `error`, or None."""
+        for recorded, uuid in self._error_nodes:
+            if recorded is error:
+                return uuid
+        return None
+
+    def snapshot(self, codec: Codec | None = None) -> RunState:
+        """
+        Saves the whole run, now, as a `RunState` of JSON-safe data. Works at
+        any time: before `run()`, from inside a hook or a node while nodes
+        run, or after the run ended. Changes nothing and appends no event.
+
+        Saves every root, every child of a saved node, and every Node that a
+        saved node's kwargs, output or hook kwargs refer to. A node that is
+        still running is saved as `ready`. `codec` encodes values that are not
+        JSON data.
+
+        Raises:
+            UnserializableNodeError: a coroutine or hook is not registered, or
+                two different nodes share one uuid.
+            UnserializableValueError: a value cannot be encoded; `node` and
+                `slot` say where it is.
+        """
+        saved_at = self._now()
+        nodes: dict[str, NodeState] = {}
+        saved: dict[str, Node] = {}
+        edges: list[EdgeState] = []
+        queue: deque[Node] = deque(self._roots)
+        while queue:
+            node = queue.popleft()
+            if node.uuid in saved:
+                continue
+            found: list[Node] = []
+            nodes[node.uuid], node_edges = _save_node(node, codec, found)
+            saved[node.uuid] = node
+            edges.extend(node_edges)
+            queue.extend(node.children)
+            queue.extend(found)
+        errors = [
+            ErrorState(
+                node=self.__error_node(e),
+                type=type(e).__name__,
+                message=str(e),
+                traceback="".join(
+                    traceback.format_exception(type(e), e, e.__traceback__)
+                ),
+            )
+            for e in self._errors
+        ]
+        return RunState(
+            run_id=self.name,
+            status=self._status,
+            saved_at=saved_at,
+            description=self.description,
+            roots=list(dict.fromkeys(root.uuid for root in self._roots)),
+            nodes=nodes,
+            edges=edges,
+            errors=errors,
+            events=self.events,
+        )
+
     def __branch_depth_first_search(
         self, node: Node, expression: str = "", leaf_nodes: list[Node] | None = None
     ):
@@ -279,6 +440,7 @@ class TreeExecutor(Generic[N]):
                     {"type": type(e).__name__, "message": str(e)},
                 )
                 self._errors.append(e)
+                self._error_nodes.append((e, node.uuid))
                 logger.error(
                     f"{'|   ' * (node.metadata.level - 1) + ('|---' if node.metadata.level > 0 else '')}\033[4;31mError\033[0m on {node}: {e}",
                     exc_info=True,
