@@ -18,6 +18,7 @@ from .components import Chunk, Node
 from .errors import (
     ForwardingOverrideError,
     ForwardingParameterError,
+    Pause,
     RestoredError,
     RunStatusError,
     UnregisteredTaskError,
@@ -962,6 +963,15 @@ class TreeExecutor(Generic[N]):
                         "node_finished", node.uuid, {"runtime": node.metadata.runtime}
                     )
                     finished = True
+                except Pause:
+                    # ? REASON: control flow, not an error. The node is not done: it
+                    # goes back to READY with no result and runs again on resume().
+                    node.status = NodeStatus.READY
+                    self.__request_pause(node.uuid)
+                    self._stop.set()  # ? REASON: also when already PAUSING or CANCELLED
+                    logger.info(
+                        f"{'|   ' * node.metadata.level}\033[4m\033[93mPaused\033[0m by {node}"
+                    )
                 except Exception as e:  # noqa: BLE001 - isolate failing node coroutines; errors are recorded in executor.errors
                     node.status = NodeStatus.FAILED
                     self.__log(
@@ -1037,18 +1047,29 @@ class TreeExecutor(Generic[N]):
 
     def __mark_ended(self) -> bool:
         """
-        Decides the terminal status when a run ends. A node error gives FAILED,
-        even after a user stop. Otherwise RUNNING becomes COMPLETED and
-        CANCELLED stays CANCELLED. A terminal status never changes again.
-        Returns True when it appended the terminal event.
+        Decides the status when a run ends. A node error (or a clock error)
+        recorded since the latest `resume()` gives FAILED, even after a user
+        stop or a pause. Otherwise RUNNING becomes COMPLETED, CANCELLED stays
+        CANCELLED, and PAUSING becomes PAUSED with one `paused` event.
+        `paused` is not terminal: `resume()` can run the run again. A
+        terminal status never changes again.
+        Returns True when it appended the terminal or `paused` event.
         """
         if self._terminal_logged:
             return False
-        if self._status not in (RunStatus.RUNNING, RunStatus.CANCELLED):
+        if self._status not in (
+            RunStatus.RUNNING,
+            RunStatus.PAUSING,
+            RunStatus.CANCELLED,
+        ):
             return False
         at = self.__stamp()  # ? REASON: before the decision, so a clock error FAILs
         if len(self._errors) > self._errors_at_resume:
             self._status = RunStatus.FAILED
+        elif self._status is RunStatus.PAUSING:
+            self._status = RunStatus.PAUSED
+            self.__append(at, "paused")  # ? REASON: not terminal; resume() goes on
+            return True
         elif self._status is RunStatus.RUNNING:
             self._status = RunStatus.COMPLETED
         self._terminal_logged = True
@@ -1081,31 +1102,74 @@ class TreeExecutor(Generic[N]):
     async def __end_run(self) -> None:
         """
         Ends a run: `__mark_ended()`, then, when it appended the terminal
-        event, the terminal `on_checkpoint` call. If that call fails, a
-        COMPLETED or CANCELLED run becomes FAILED with one more `failed`
-        event (the hook already saw the first terminal event); the hook is
-        not called again.
+        event (or the `paused` event), the `on_checkpoint` call. If that call
+        fails, a COMPLETED, CANCELLED or PAUSED run becomes FAILED with one
+        more `failed` event (the hook already saw the first event); the hook
+        is not called again.
         """
         if not self.__mark_ended():
             return
         if await self.__checkpoint():
             return
-        if self._status in (RunStatus.COMPLETED, RunStatus.CANCELLED):
+        if self._status in (
+            RunStatus.COMPLETED,
+            RunStatus.CANCELLED,
+            RunStatus.PAUSED,
+        ):
             at = self.__stamp()
             self._status = RunStatus.FAILED
+            self._terminal_logged = True
             self.__append(at, RunStatus.FAILED.value)
+
+    def pause(self) -> None:
+        """
+        Pauses a running tree between nodes. Synchronous and idempotent: it
+        sets a flag and returns at once, and never raises.
+
+        Does nothing unless `status` is RUNNING. While RUNNING it sets
+        `status` to PAUSING, appends one `pause_requested` event with
+        `data={"by": "host"}`, and stops the tree: no new node starts and no
+        child is queued, while the nodes already running finish normally
+        (their output, hooks and results are kept). Then `run()`,
+        `yielding()` or `resume()` returns with `status` PAUSED and one
+        `paused` event. Nodes taken off the queue without starting stay
+        READY; `resume()` runs them and the rest of the tree.
+
+        Safe to call from a hook or a node coroutine that holds the executor:
+        it waits for nothing. A pause is not an error: it adds nothing to
+        `errors`. If a node error is recorded before the run stops, the run
+        ends FAILED instead. `stop_tree()` after `pause()` cancels the run.
+
+        A node can also pause the run by raising `grafo.Pause`: that requests
+        the pause with `data={"by": <node uuid>}` and leaves that node READY,
+        with no result, to run again on `resume()`.
+        """
+        self.__request_pause("host")
+
+    def __request_pause(self, by: str) -> None:
+        """
+        The pause request shared by `pause()` (`by="host"`) and a node that
+        raises `Pause` (`by=<node uuid>`). Does nothing unless `status` is
+        RUNNING. While RUNNING: status PAUSING, one `pause_requested` event
+        with `data={"by": by}`, then the stop flag.
+        """
+        if self._status is not RunStatus.RUNNING:
+            return
+        self._status = RunStatus.PAUSING
+        self.__log("pause_requested", data={"by": by})
+        self._stop.set()
 
     async def stop_tree(self) -> None:
         """
         Gracefully stops all workers. Running nodes finish; no new node starts.
 
         Sets `status` to CANCELLED at once when the run has not ended yet
-        (CREATED or RUNNING). A node error recorded by the end of the run
-        still turns it into FAILED. After the run has ended, `status` does
+        (CREATED, RUNNING or PAUSING). A node error recorded by the end of the
+        run still turns it into FAILED. After the run has ended, `status` does
         not change.
         """
         await self.__shutdown()
-        if self._status in (RunStatus.CREATED, RunStatus.RUNNING):
+        if self._status in (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSING):
             self._status = RunStatus.CANCELLED
 
     async def run(self) -> list[Node[N] | Chunk[N]]:
