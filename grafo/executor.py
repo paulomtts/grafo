@@ -14,6 +14,11 @@ from grafo._internal import logger
 from grafo._internal.encoding import Codec, encode
 
 from .components import Chunk, Node
+from .errors import (
+    UnregisteredTaskError,
+    UnserializableNodeError,
+    UnserializableValueError,
+)
 from .registry import HookRegistry, TaskRegistry
 from .state import (
     EdgeState,
@@ -32,13 +37,27 @@ N = TypeVar("N")
 _NODE_HOOK_SLOTS = ("on_connect", "on_disconnect", "on_before_run", "on_after_run")
 
 
+def _label(fn: Any) -> str:
+    """A function's `__qualname__`, or its repr when it has none."""
+    return getattr(fn, "__qualname__", None) or repr(fn)
+
+
 def _save_value(
     uuid: str, slot: str, value: Any, codec: Codec | None, found: list[Node]
 ) -> Any:
     """
     Encodes one value of node `uuid`. Appends each Node met to `found`.
+    Raises UnserializableValueError naming the node and the slot.
     """
-    return encode(value, codec=codec, found=found)
+    try:
+        return encode(value, codec=codec, found=found)
+    except UnserializableValueError as exc:
+        raise UnserializableValueError(
+            f"Cannot save node {uuid!r}, {slot}: {exc}",
+            path=exc.path,
+            node=uuid,
+            slot=slot,
+        ) from exc
 
 
 def _save_hook(
@@ -50,11 +69,20 @@ def _save_hook(
 ) -> HookState | None:
     """
     Saves one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or None.
+    Raises UnserializableNodeError when the callback is not registered.
     """
     if prop is None:
         return None
     callback, fixed_kwargs = prop
-    name = HookRegistry.name_of(callback)
+    try:
+        name = HookRegistry.name_of(callback)
+    except UnregisteredTaskError as exc:
+        raise UnserializableNodeError(
+            f"Cannot save node {uuid!r}, {slot}: {_label(callback)} is not "
+            f"registered in the hook registry; register it with @grafo.hook.",
+            node=uuid,
+            slot=slot,
+        ) from exc
     kwargs = _save_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found)
     return HookState(hook=name, kwargs=kwargs)
 
@@ -68,7 +96,15 @@ def _save_node(
     Appends each Node met while encoding to `found`.
     """
     uuid = node.uuid
-    task_name = TaskRegistry.name_of(node.coroutine)
+    try:
+        task_name = TaskRegistry.name_of(node.coroutine)
+    except UnregisteredTaskError as exc:
+        raise UnserializableNodeError(
+            f"Cannot save node {uuid!r}, coroutine: {_label(node.coroutine)} is "
+            f"not registered in the task registry; register it with @grafo.task.",
+            node=uuid,
+            slot="coroutine",
+        ) from exc
     kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found)
     if inspect.isasyncgenfunction(node.coroutine):
         output = node._aggregated_output
@@ -296,7 +332,15 @@ class TreeExecutor(Generic[N]):
         queue: deque[Node] = deque(self._roots)
         while queue:
             node = queue.popleft()
-            if node.uuid in saved:
+            known = saved.get(node.uuid)
+            if known is not None:
+                if known is not node:
+                    raise UnserializableNodeError(
+                        f"Cannot save node {node.uuid!r}, uuid: two different "
+                        f"nodes share the uuid {node.uuid!r}.",
+                        node=node.uuid,
+                        slot="uuid",
+                    )
                 continue
             found: list[Node] = []
             nodes[node.uuid], node_edges = _save_node(node, codec, found)

@@ -16,6 +16,7 @@ import pytest
 import grafo
 import grafo.errors
 from grafo import (
+    Chunk,
     EdgeState,
     ErrorState,
     HookRegistry,
@@ -26,6 +27,7 @@ from grafo import (
     RunStatus,
     TaskRegistry,
     TreeExecutor,
+    UnregisteredTaskError,
     UnserializableNodeError,
     UnserializableValueError,
 )
@@ -602,3 +604,201 @@ def test_snapshot_description_none_and_duplicate_roots():
     assert state.description == ""
     assert state.roots == ["a"]
     assert list(state.nodes) == ["a"]
+
+
+# --- Failures name the node and the slot (integration) ------------------------
+
+
+@pytest.mark.asyncio
+async def test_snapshot_unregistered_coroutine():
+    async def unknown_task() -> None:
+        return None
+
+    a = Node(unknown_task, uuid="a", timeout=5)
+    executor = TreeExecutor(roots=[a])
+
+    with pytest.raises(UnserializableNodeError) as info:
+        executor.snapshot()
+
+    error = info.value
+    assert error.node == "a"
+    assert error.slot == "coroutine"
+    assert "'a'" in str(error)
+    assert "coroutine" in str(error)
+    assert unknown_task.__qualname__ in str(error)
+    assert "@grafo.task" in str(error)
+    assert isinstance(error.__cause__, UnregisteredTaskError)
+
+
+HOOK_SLOTS = ["on_connect", "on_disconnect", "on_before_run", "on_after_run"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slot", [*HOOK_SLOTS, "on_before_forward"])
+async def test_snapshot_unregistered_hook(slot):
+    async def unknown_hook(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def b_task(x: Any) -> Any:
+        return x
+
+    TaskRegistry.register("b_task", b_task)
+    if slot == "on_before_forward":
+        a = Node(registered_task("a_task"), uuid="a", timeout=5)
+        b = Node(b_task, uuid="b", timeout=5)
+        await a.connect(b, forward="x", on_before_forward=unknown_hook)
+        expected_slot = "on_before_forward['b']"
+    else:
+        a = Node(
+            registered_task("a_task"),
+            uuid="a",
+            timeout=5,
+            **{slot: (unknown_hook, None)},
+        )
+        expected_slot = slot
+    executor = TreeExecutor(roots=[a])
+
+    with pytest.raises(UnserializableNodeError) as info:
+        executor.snapshot()
+
+    error = info.value
+    assert error.node == "a"
+    assert error.slot == expected_slot
+    assert expected_slot in str(error)
+    assert unknown_hook.__qualname__ in str(error)
+    assert "@grafo.hook" in str(error)
+    assert isinstance(error.__cause__, UnregisteredTaskError)
+
+
+def test_snapshot_hook_wrapper_is_unregistered():
+    registered = registered_hook("notify")
+
+    async def wrapper(**kwargs: Any) -> None:
+        await registered(**kwargs)
+
+    a = Node(
+        registered_task("a_task"), uuid="a", timeout=5, on_after_run=(wrapper, None)
+    )
+    executor = TreeExecutor(roots=[a])
+
+    with pytest.raises(UnserializableNodeError) as info:
+        executor.snapshot()
+
+    assert info.value.node == "a"
+    assert info.value.slot == "on_after_run"
+
+
+async def _object_kwarg() -> TreeExecutor:
+    a = Node(registered_task("a_task"), uuid="a", kwargs={"o": object()}, timeout=5)
+    return TreeExecutor(roots=[a])
+
+
+async def _object_hook_kwarg() -> TreeExecutor:
+    a = Node(
+        registered_task("a_task"),
+        uuid="a",
+        timeout=5,
+        on_after_run=(registered_hook("after"), {"o": object()}),
+    )
+    return TreeExecutor(roots=[a])
+
+
+async def _object_output() -> TreeExecutor:
+    async def make_object() -> object:
+        return object()
+
+    TaskRegistry.register("make_object", make_object)
+    a = Node(make_object, uuid="a", timeout=5)
+    executor = TreeExecutor(roots=[a])
+    await drive(executor)
+    return executor
+
+
+async def _raising_lambda() -> TreeExecutor:
+    a = Node(
+        registered_task("a_task"), uuid="a", kwargs={"f": lambda: 1 / 0}, timeout=5
+    )
+    return TreeExecutor(roots=[a])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("build", "slot", "path"),
+    [
+        (_object_kwarg, "kwargs", "$['o']"),
+        (_object_hook_kwarg, "on_after_run.kwargs", "$['o']"),
+        (_object_output, "output", "$"),
+        (_raising_lambda, "kwargs", "$['f']"),
+    ],
+    ids=["kwargs", "hook-kwargs", "output", "raising-lambda"],
+)
+async def test_snapshot_unencodable_value_names_node_and_slot(build, slot, path):
+    executor = await build()
+
+    with pytest.raises(UnserializableValueError) as info:
+        executor.snapshot()
+
+    error = info.value
+    assert error.node == "a"
+    assert error.slot == slot
+    assert error.path == path
+    assert str(error).startswith(f"Cannot save node 'a', {slot}: ")
+    assert isinstance(error.__cause__, UnserializableValueError)
+    assert error.__cause__.path == path
+    assert str(error) == f"Cannot save node 'a', {slot}: {error.__cause__}"
+
+
+@pytest.mark.asyncio
+async def test_snapshot_duplicate_uuid():
+    r = Node(registered_task("r_task"), uuid="r", timeout=5)
+    first = Node(registered_task("x1_task"), uuid="x", timeout=5)
+    second = Node(registered_task("x2_task"), uuid="x", timeout=5)
+    await r.connect(first)
+    await r.connect(second)
+
+    with pytest.raises(UnserializableNodeError) as info:
+        TreeExecutor(roots=[r]).snapshot()
+
+    assert info.value.node == "x"
+    assert info.value.slot == "uuid"
+    assert "two different nodes" in str(info.value)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_diamond_saves_shared_node_once():
+    r, p, q, d = (
+        Node(registered_task(f"{uuid}_task"), uuid=uuid, timeout=5)
+        for uuid in ("r", "p", "q", "d")
+    )
+    await r.connect(p)
+    await r.connect(q)
+    await p.connect(d)
+    await q.connect(d)
+
+    state = TreeExecutor(roots=[r]).snapshot()
+
+    assert list(state.nodes) == ["r", "p", "q", "d"]
+    assert state.edges == [
+        EdgeState(parent="r", child="p"),
+        EdgeState(parent="r", child="q"),
+        EdgeState(parent="p", child="d"),
+        EdgeState(parent="q", child="d"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_yielded_chunks_need_a_codec():
+    async def chunks():
+        yield Chunk("y", 1)
+
+    TaskRegistry.register("chunks", chunks)
+    y = Node(chunks, uuid="y", timeout=5)
+    executor = TreeExecutor(roots=[y])
+    await drive(executor)
+
+    with pytest.raises(UnserializableValueError) as info:
+        executor.snapshot()
+
+    assert info.value.node == "y"
+    assert info.value.slot == "output"
+    assert info.value.path == "$[0]"
