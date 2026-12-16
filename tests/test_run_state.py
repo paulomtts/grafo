@@ -490,6 +490,27 @@ def test_from_dict_bad_values(change, error, text):
     assert text in str(info.value)
 
 
+def test_from_dict_defaults_and_required_keys_on_parts():
+    assert HookState.from_dict({"hook": "h"}) == HookState(hook="h", kwargs={})
+    assert ErrorState.from_dict({"type": "E", "message": "m"}) == ErrorState(
+        node=None, type="E", message="m", traceback=""
+    )
+    assert EdgeState.from_dict({"from": "a", "to": "b", "extra": 1}) == EdgeState(
+        parent="a", child="b"
+    )
+
+    with pytest.raises(KeyError, match="hook"):
+        HookState.from_dict({"kwargs": {}})
+    with pytest.raises(KeyError, match="message"):
+        ErrorState.from_dict({"type": "E"})
+    with pytest.raises(KeyError, match="to"):
+        EdgeState.from_dict({"from": "a"})
+    with pytest.raises(KeyError, match="level"):
+        NodeState.from_dict({"task": "t", "status": "pending", "runs": 0})
+    with pytest.raises(KeyError, match="at"):
+        Event.from_dict({"seq": 1, "type": "run_started"})
+
+
 def test_from_dict_accepts_design_sample():
     sample = {
         "schema": "grafo.run/1",
