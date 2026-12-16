@@ -1,4 +1,7 @@
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .state import RunStatus
 
 
 class SafeExecutionError(Exception):
@@ -101,3 +104,15 @@ class UnsupportedSchemaError(ValueError):
     def __init__(self, message: str, *, schema: Any) -> None:
         super().__init__(message)
         self.schema = schema
+
+
+class RunStatusError(RuntimeError):
+    """
+    Exception raised when a method is called while the run is in a status that does not allow it, for example `TreeExecutor.resume()` on a run that completed.
+
+    `status` holds the run's status at the time of the call.
+    """
+
+    def __init__(self, message: str, *, status: "RunStatus") -> None:
+        super().__init__(message)
+        self.status = status
