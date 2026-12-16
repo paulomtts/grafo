@@ -366,8 +366,6 @@ from typing import Any
 Then append at the end of the file (after `NodeStatus`, two blank lines before it):
 
 ```python
-
-
 @dataclass(frozen=True, slots=True)
 class Event:
     """
@@ -531,8 +529,6 @@ START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 Then, directly after the `TickClock` class (before the `# --- Event and the events property (unit)` comment), add:
 
 ```python
-
-
 def make(
     name: str,
     ran: list[str],
@@ -573,8 +569,6 @@ def kinds(executor: TreeExecutor) -> list[tuple[str, str | None]]:
 Append to the end of `tests/test_event_log.py`:
 
 ```python
-
-
 # --- What a run appends (integration) -----------------------------------------
 
 
@@ -892,8 +886,6 @@ async def test_non_utc_clock_gives_utc_at():
 Append to the end of `tests/test_event_log.py`:
 
 ```python
-
-
 # --- Review Focus: inputs the spec implies -----------------------------------
 
 
@@ -1044,6 +1036,7 @@ with:
 
 5c. Directly after `_now()` (after its `return result.astimezone(timezone.utc)`, before `def __branch_depth_first_search`), add:
 
+<!-- fmt:off -->
 ```python
     def __stamp(self) -> datetime:
         """Reads the clock once for one event."""
@@ -1067,6 +1060,7 @@ with:
         """Reads the clock and appends one event."""
         self.__append(self.__stamp(), kind, node, data)
 ```
+<!-- fmt:on -->
 
 - [ ] **Step 6: Append the node events in `__worker`**
 
@@ -1097,12 +1091,14 @@ with:
 
 with:
 
+<!-- fmt:off -->
 ```python
                 node.status = NodeStatus.DONE
                 self.__log(
                     "node_finished", node.uuid, {"runtime": node.metadata.runtime}
                 )
 ```
+<!-- fmt:on -->
 
 6c. `node_failed`. Replace:
 
@@ -1279,8 +1275,6 @@ git commit -m "feat: append run and node events to TreeExecutor.events"
 In `tests/test_event_log.py`, directly after the `TickClock` class (before `def make(`), add:
 
 ```python
-
-
 class FailingClock:
     """Like TickClock, but raises RuntimeError("clock") on the call numbers in
     `fail_on` (1-based), or on every call with `always=True`."""
@@ -1300,8 +1294,6 @@ class FailingClock:
 and directly after the `drive` function (before `def kinds(`), add:
 
 ```python
-
-
 def live_workers() -> list[asyncio.Task]:
     """Worker tasks that have not exited yet, tracked or popped."""
     return [
@@ -1316,8 +1308,6 @@ def live_workers() -> list[asyncio.Task]:
 Append to the end of `tests/test_event_log.py`:
 
 ```python
-
-
 # --- A bad clock during a run (integration) ----------------------------------
 
 
@@ -1416,14 +1406,17 @@ Expected:
 
 Replace:
 
+<!-- fmt:off -->
 ```python
     def __stamp(self) -> datetime:
         """Reads the clock once for one event."""
         return self._now()
 ```
+<!-- fmt:on -->
 
 with:
 
+<!-- fmt:off -->
 ```python
     def __stamp(self) -> datetime:
         """
@@ -1445,6 +1438,7 @@ with:
             self._stop.set()
             return self._events[-1].at
 ```
+<!-- fmt:on -->
 
 (Do not add a `# noqa: BLE001` here: ruff reports it as an unused `noqa` (RUF100).)
 
