@@ -14,7 +14,7 @@ import pytest
 
 import grafo
 from grafo import Codec, Node, UnserializableValueError
-from grafo._internal.encoding import encode
+from grafo._internal.encoding import decode, encode
 
 
 async def noop_coroutine():
@@ -445,3 +445,140 @@ def test_codec_payload_must_be_strict_json(payload):
     with pytest.raises(UnserializableValueError, match="not JSON") as excinfo:
         encode({"when": WHEN}, codec=ReturningCodec(payload))
     assert_error_path(excinfo, "$['when']")
+
+
+# --- decode: round trips (T1-T8, T17-T18, decode side) ---
+
+
+def round_trip(value, *, nodes=None, codec=None):
+    text = json.dumps(encode(value, codec=codec), allow_nan=False)
+    return decode(json.loads(text), nodes=nodes or {}, codec=codec)
+
+
+@pytest.mark.parametrize("value", [None, True, False, 0, -7, 1.5, "", "héllo"])
+def test_scalars_round_trip(value):
+    result = round_trip(value)
+    assert result == value
+    assert type(result) is type(value)
+
+
+@pytest.mark.parametrize(
+    "value", [[1, [2, {"a": None}]], {"x": {"y": [1, "z"]}}], ids=["list", "dict"]
+)
+def test_nested_containers_round_trip(value):
+    assert round_trip(value) == value
+
+
+def test_tuples_round_trip_as_lists():
+    assert round_trip((1, (2, 3))) == [1, [2, 3]]
+
+
+def test_node_reference_round_trips_to_identical_node():
+    node = make_node("n1")
+    assert round_trip(node, nodes={"n1": node}) is node
+
+
+def test_lambda_round_trips_as_its_result():
+    node = make_node("n1")
+    assert round_trip(
+        {"n": lambda: node, "d": lambda: {"k": [1]}}, nodes={"n1": node}
+    ) == {
+        "n": node,
+        "d": {"k": [1]},
+    }
+
+
+def test_event_callbacks_hook_kwargs_round_trip_to_identical_nodes():
+    success_node = make_node("success")
+    failure_node = make_node("failure")
+    router = make_node("router")
+    hook_kwargs = {
+        "router_node": lambda: router,
+        "success_node": success_node,
+        "failure_node": failure_node,
+    }
+    nodes = {n.uuid: n for n in (router, success_node, failure_node)}
+
+    result = round_trip(hook_kwargs, nodes=nodes)
+
+    assert list(result) == ["router_node", "success_node", "failure_node"]
+    assert result["router_node"] is router
+    assert result["success_node"] is success_node
+    assert result["failure_node"] is failure_node
+
+
+def test_reserved_key_with_other_keys_round_trips_as_data():
+    value = {"$node": "x", "other": 1}
+    assert round_trip(value) == value
+
+
+def test_codec_values_round_trip():
+    value = {"when": WHEN, "tags": {"b", "a"}}
+    assert round_trip(value, codec=DatetimeSetCodec()) == value
+
+
+def test_codec_payload_with_node_key_is_passed_to_codec_decode_unchanged():
+    codec = ReturningCodec({"$node": "x"})
+    assert round_trip(WHEN, codec=codec) == "decoded"
+    assert codec.decoded == [{"$node": "x"}]
+
+
+def test_decode_does_not_mutate_its_input():
+    data = {"a": [1, {"b": None}], "n": {"$node": "n1"}}
+    before = copy.deepcopy(data)
+    decode(data, nodes={"n1": make_node("n1")})
+    assert data == before
+
+
+def test_decode_returns_new_containers():
+    data = {"a": [1, {"b": None}]}
+    result = decode(data, nodes={})
+    assert result == data
+    assert result is not data
+    assert result["a"] is not data["a"]
+
+
+# --- decode: errors (T24-T26) ---
+
+
+def test_decode_unknown_node_uuid_raises_with_uuid():
+    with pytest.raises(
+        UnserializableValueError, match=re.escape("'missing'")
+    ) as excinfo:
+        decode({"$node": "missing"}, nodes={})
+    assert_error_path(excinfo, "$")
+
+
+def test_decode_non_string_node_uuid_raises():
+    with pytest.raises(UnserializableValueError) as excinfo:
+        decode({"a": [{"$node": 5}]}, nodes={})
+    assert_error_path(excinfo, "$['a'][0]")
+
+
+def test_decode_codec_marker_without_codec_raises():
+    with pytest.raises(UnserializableValueError, match="codec is needed") as excinfo:
+        decode({"$codec": 1}, nodes={})
+    assert_error_path(excinfo, "$")
+
+
+def test_decode_codec_failure_is_wrapped_with_cause():
+    with pytest.raises(UnserializableValueError) as excinfo:
+        decode({"w": {"$codec": 1}}, nodes={}, codec=RaisingCodec())
+    assert_error_path(excinfo, "$['w']")
+    assert isinstance(excinfo.value.__cause__, ValueError)
+
+
+@pytest.mark.parametrize(
+    ("data", "path"),
+    [
+        ((1, 2), "$"),
+        ({1: "a"}, "$"),
+        ({"a": object()}, "$['a']"),
+        ({"s": {1}}, "$['s']"),
+    ],
+    ids=["tuple", "int-key", "object", "set"],
+)
+def test_decode_non_json_data_raises_at_its_position(data, path):
+    with pytest.raises(UnserializableValueError, match="not JSON") as excinfo:
+        decode(data, nodes={})
+    assert_error_path(excinfo, path)

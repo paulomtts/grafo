@@ -12,6 +12,7 @@ which imports `grafo._internal`); import it by its full path.
 
 import math
 import types
+from collections.abc import Mapping
 from typing import Any, Protocol
 
 from grafo.components import Node
@@ -174,3 +175,72 @@ def _copy_plain_json(payload: Any, path: str, stack: set[int]) -> Any:
         f"JSON (type {type(payload).__qualname__!r}).",
         path=path,
     )
+
+
+def decode(data: Any, *, nodes: Mapping[str, Node], codec: Codec | None = None) -> Any:
+    """
+    Return the value that `data` (an `encode` result after a JSON round trip)
+    stands for. `{"$node": uuid}` becomes `nodes[uuid]`.
+
+    :raises UnserializableValueError: if `data` cannot be decoded; `err.path`
+        names its position, starting at `$`.
+    """
+    return _decode(data, _ROOT, nodes, codec)
+
+
+def _decode(
+    data: Any, path: str, nodes: Mapping[str, Node], codec: Codec | None
+) -> Any:
+    if data is None or type(data) in (bool, int, float, str):
+        return data
+    if type(data) is list:
+        return [
+            _decode(item, f"{path}[{index}]", nodes, codec)
+            for index, item in enumerate(data)
+        ]
+    if type(data) is dict and all(type(key) is str for key in data):
+        if list(data) == [NODE_KEY]:
+            return _decode_node(data[NODE_KEY], path, nodes)
+        if list(data) == [CODEC_KEY]:
+            return _decode_codec(data[CODEC_KEY], path, codec)
+        return {
+            key: _decode(item, f"{path}[{key!r}]", nodes, codec)
+            for key, item in data.items()
+        }
+    raise UnserializableValueError(
+        f"Cannot decode data at {path}: it is not JSON "
+        f"(type {type(data).__qualname__!r}, or a dict key that is not a string).",
+        path=path,
+    )
+
+
+def _decode_node(uuid: Any, path: str, nodes: Mapping[str, Node]) -> Node:
+    if type(uuid) is not str:
+        raise UnserializableValueError(
+            f"Cannot decode data at {path}: a {NODE_KEY!r} reference must be a "
+            f"string uuid, got {uuid!r}.",
+            path=path,
+        )
+    if uuid not in nodes:
+        raise UnserializableValueError(
+            f"Cannot decode data at {path}: no node with uuid {uuid!r} was given.",
+            path=path,
+        )
+    return nodes[uuid]
+
+
+def _decode_codec(payload: Any, path: str, codec: Codec | None) -> Any:
+    if codec is None:
+        raise UnserializableValueError(
+            f"Cannot decode data at {path}: it was saved by a codec; a codec is "
+            f"needed to decode it.",
+            path=path,
+        )
+    try:
+        return codec.decode(payload)
+    except Exception as exc:
+        raise UnserializableValueError(
+            f"Cannot decode data at {path}: the codec raised "
+            f"{type(exc).__qualname__}: {exc}",
+            path=path,
+        ) from exc
