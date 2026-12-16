@@ -106,6 +106,45 @@ if executor.errors:
         print(f"  - {error}")
 ```
 
+### status
+
+```python
+@property
+def status(self) -> RunStatus:
+    """Where the run is. Read-only; reading it never changes state."""
+```
+
+`RunStatus` is a `str` enum, importable as `from grafo import RunStatus`:
+
+| Member | Value | Meaning |
+|---|---|---|
+| `CREATED` | `"created"` | The executor exists and no run has started. |
+| `RUNNING` | `"running"` | `run()` or `yielding()` is running nodes. |
+| `PAUSING` | `"pausing"` | Reserved for a later release. Not set yet. |
+| `PAUSED` | `"paused"` | Reserved for a later release. Not set yet. |
+| `COMPLETED` | `"completed"` | The run ended with no node error and no user `stop_tree()` call. |
+| `FAILED` | `"failed"` | The run ended and at least one node raised (`executor.errors` is not empty). |
+| `CANCELLED` | `"cancelled"` | The user called `stop_tree()` before the run ended, and no node raised. |
+
+Rules:
+
+- `status` is `RUNNING` from before the first node starts until the run ends. A node coroutine that reads it sees `RUNNING`. For `yielding()`, this starts on the first iteration, not when `yielding()` is called.
+- The terminal status is set before `run()` returns, and before `yielding()` stops after its last item.
+- A node that is never reached (for example, a hook disconnected one of its parents) does not change the outcome: the run still ends `COMPLETED`.
+- A user `stop_tree()` call sets `CANCELLED` at once. If a node that was still running then raises, the run ends `FAILED`: an error always wins over a cancel.
+- A terminal status (`COMPLETED`, `FAILED`, `CANCELLED`) never changes again.
+- `RunStatus.COMPLETED == "completed"`, and `json.dumps(executor.status)` gives `'"completed"'`. Use `executor.status.value` for the plain string. Do not use `f"{executor.status}"`: its output differs between Python versions.
+
+**Example:**
+```python
+from grafo import RunStatus
+
+await executor.run()
+
+if executor.status is RunStatus.FAILED:
+    print(f"{len(executor.errors)} node(s) failed")
+```
+
 ## Methods
 
 ### run
@@ -213,9 +252,12 @@ async def stop_tree(self) -> None:
     """
     Gracefully stop tree execution.
 
-    Signals workers to stop processing new nodes.
+    Signals workers to stop processing new nodes. Running nodes finish;
+    no new node starts.
     """
 ```
+
+Calling `stop_tree()` yourself sets `executor.status` to `RunStatus.CANCELLED` at once, if the run has not ended yet (`CREATED` or `RUNNING`). If a node that was still running raises after that, the run ends `FAILED`. A call after the run has ended does not change `status`. If you call `stop_tree()` before `run()`, the later `run()` runs no node and returns `[]`, and `status` stays `CANCELLED`.
 
 **Example:**
 ```python
@@ -232,6 +274,8 @@ async def run_with_timeout():
         print("Execution timed out, stopping...")
         await executor.stop_tree()
 ```
+
+After `stop_tree()` returns in this example, `executor.status` is `RunStatus.CANCELLED`, even though `run()` never reached its end.
 
 ## Execution Behavior
 

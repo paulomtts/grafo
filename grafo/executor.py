@@ -9,6 +9,7 @@ from uuid import uuid4
 from grafo._internal import logger
 
 from .components import Chunk, Node
+from .state import RunStatus
 
 N = TypeVar("N")
 
@@ -50,6 +51,7 @@ class TreeExecutor(Generic[N]):
         # must not resize: its own pops and sentinels would mix with them and
         # leave some unconsumed, so queue.join() would never return.
         self._stop_sentinels = 0
+        self._status: RunStatus = RunStatus.CREATED
 
     def __repr__(self):
         expression = (
@@ -76,6 +78,11 @@ class TreeExecutor(Generic[N]):
     @property
     def errors(self) -> list[Exception]:
         return self._errors
+
+    @property
+    def status(self) -> RunStatus:
+        """Where the run is. Read-only; reading it never changes state."""
+        return self._status
 
     def __branch_depth_first_search(
         self, node: Node, expression: str = "", leaf_nodes: list[Node] | None = None
@@ -197,17 +204,47 @@ class TreeExecutor(Generic[N]):
                     leaf_nodes.append(leaf)
         return leaf_nodes
 
-    async def stop_tree(self):
+    async def __shutdown(self):
         """
-        Gracefully stops all workers.
+        Stops the tree: no new node starts, and each worker gets one None
+        sentinel. Workers that already got theirs get no second one, because
+        an unconsumed sentinel would keep queue.join() waiting forever.
         """
         self._stop.set()
-        # ? REASON: each worker takes exactly one sentinel. Workers that already
-        # got theirs get no second one: an unconsumed sentinel would keep
-        # queue.join() waiting forever.
         for _ in range(len(self._workers) - self._stop_sentinels):
             self._queue.put_nowait(None)
         self._stop_sentinels = max(self._stop_sentinels, len(self._workers))
+
+    def __mark_running(self):
+        """CREATED -> RUNNING. A run stopped before it started stays CANCELLED."""
+        if self._status is RunStatus.CREATED:
+            self._status = RunStatus.RUNNING
+
+    def __mark_ended(self):
+        """
+        Decides the terminal status when a run ends. A node error gives FAILED,
+        even after a user stop. Otherwise RUNNING becomes COMPLETED and
+        CANCELLED stays CANCELLED. A terminal status never changes again.
+        """
+        if self._status not in (RunStatus.RUNNING, RunStatus.CANCELLED):
+            return
+        if self._errors:
+            self._status = RunStatus.FAILED
+        elif self._status is RunStatus.RUNNING:
+            self._status = RunStatus.COMPLETED
+
+    async def stop_tree(self) -> None:
+        """
+        Gracefully stops all workers. Running nodes finish; no new node starts.
+
+        Sets `status` to CANCELLED at once when the run has not ended yet
+        (CREATED or RUNNING). A node error recorded by the end of the run
+        still turns it into FAILED. After the run has ended, `status` does
+        not change.
+        """
+        await self.__shutdown()
+        if self._status in (RunStatus.CREATED, RunStatus.RUNNING):
+            self._status = RunStatus.CANCELLED
 
     async def run(self) -> list[Node[N] | Chunk[N]]:
         """C = TypeVar("C")
@@ -224,6 +261,7 @@ class TreeExecutor(Generic[N]):
 
         if len(self._workers) == 0:
             raise ValueError("No workers were created.")
+        self.__mark_running()
 
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90mRunning {f'{self._uuid}' if self._uuid else ''} with {len(self._roots)} root node(s)...\033[0m"
@@ -231,8 +269,9 @@ class TreeExecutor(Generic[N]):
         start_time = time.time()
 
         await self._queue.join()
-        await self.stop_tree()
+        await self.__shutdown()
         await asyncio.gather(*self._workers, return_exceptions=True)
+        self.__mark_ended()
 
         end_time = time.time()
         logger.info(
@@ -258,6 +297,7 @@ class TreeExecutor(Generic[N]):
 
         if len(self._workers) == 0:
             raise ValueError("No workers were created.")
+        self.__mark_running()
 
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90mRunning {f'{self._uuid}' if self._uuid else ''} with {len(self._roots)} root node(s)...\033[0m"
@@ -272,12 +312,13 @@ class TreeExecutor(Generic[N]):
             await asyncio.sleep(latency)  # ? REASON: prevent busy-waiting
 
         await self._queue.join()
-        await self.stop_tree()
+        await self.__shutdown()
         await asyncio.gather(*self._workers, return_exceptions=True)
 
         # ? REASON: Yield any remaining results safely
         while self._output:
             yield self._output.pop(0)
+        self.__mark_ended()
 
         end_time = time.time()
         logger.info(
