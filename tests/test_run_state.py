@@ -665,3 +665,436 @@ def test_deeply_nested_values_are_copied_both_ways():
     out = event.to_dict()
     out["data"]["nested"][1]["x"].append(3)
     assert event.data == {"nested": [[1], {"x": [2]}]}
+
+
+# --- summary() (unit) ---------------------------------------------------------
+
+
+def make_state(nodes: list[str], events: list[Event]) -> RunState:
+    """A state with plain pending nodes and the given log."""
+    return RunState(
+        run_id="r",
+        status=RunStatus.CREATED,
+        saved_at=START,
+        nodes={
+            uuid: NodeState(task="t", status=NodeStatus.PENDING, runs=0, level=0)
+            for uuid in nodes
+        },
+        events=events,
+    )
+
+
+def iso(s: float) -> str:
+    """The R3 string `summary()` writes for t(s)."""
+    return t(s).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+NO_RUNS = {
+    "runs": 0,
+    "runtime": 0.0,
+    "last_started_at": None,
+    "last_finished_at": None,
+}
+
+
+def test_summary_empty_log():
+    summary = make_state(["a", "b"], []).summary(now=t(100))
+    assert summary == {
+        "status": "created",
+        "started_at": None,
+        "pauses": [],
+        "running_seconds": 0.0,
+        "paused_seconds": 0.0,
+        "nodes": {"a": NO_RUNS, "b": NO_RUNS},
+        "counts": {"pending": 2, "ready": 0, "running": 0, "done": 0, "failed": 0},
+    }
+
+
+def test_summary_completed_run_exact():
+    state = make_state(
+        ["a", "b"],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 1, "node_started", "a"),
+            ev(3, 2, "node_finished", "a", {"runtime": 0.5}),
+            ev(4, 3, "node_started", "b"),
+            ev(5, 4, "node_finished", "b", {"runtime": 0.25}),
+            ev(6, 5, "completed"),
+        ],
+    )
+    summary = state.summary(now=t(100))
+    assert summary == {
+        "status": "completed",
+        "started_at": "2026-01-02T03:04:05Z",
+        "pauses": [],
+        "running_seconds": 5.0,
+        "paused_seconds": 0.0,
+        "nodes": {
+            "a": {
+                "runs": 1,
+                "runtime": 0.5,
+                "last_started_at": "2026-01-02T03:04:06Z",
+                "last_finished_at": "2026-01-02T03:04:07Z",
+            },
+            "b": {
+                "runs": 1,
+                "runtime": 0.25,
+                "last_started_at": "2026-01-02T03:04:08Z",
+                "last_finished_at": "2026-01-02T03:04:09Z",
+            },
+        },
+        "counts": {"pending": 0, "ready": 0, "running": 0, "done": 2, "failed": 0},
+    }
+    assert list(summary) == [
+        "status",
+        "started_at",
+        "pauses",
+        "running_seconds",
+        "paused_seconds",
+        "nodes",
+        "counts",
+    ]
+    json.dumps(summary, allow_nan=False)
+
+
+def test_summary_open_pause():
+    state = make_state(
+        ["a"],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 1, "node_started", "a"),
+            ev(3, 2, "node_finished", "a", {"runtime": 1.0}),
+            ev(4, 3, "pause_requested", data={"by": "host"}),
+            ev(5, 4, "paused"),
+        ],
+    )
+    summary = state.summary(now=t(34))
+    assert summary["status"] == "paused"
+    assert summary["pauses"] == [
+        {"paused_at": iso(4), "resumed_at": None, "by": "host"}
+    ]
+    assert list(summary["pauses"][0]) == ["paused_at", "resumed_at", "by"]
+    assert summary["running_seconds"] == 4.0
+    assert summary["paused_seconds"] == 30.0
+
+
+def test_summary_closed_pause_then_complete():
+    state = make_state(
+        ["a"],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 1, "node_started", "a"),
+            ev(3, 2, "node_finished", "a", {"runtime": 1.0}),
+            ev(4, 3, "pause_requested", data={"by": "a"}),
+            ev(5, 4, "paused"),
+            ev(6, 10, "resumed"),
+            ev(7, 12, "completed"),
+        ],
+    )
+    summary = state.summary(now=t(100))
+    assert summary["status"] == "completed"
+    assert summary["pauses"] == [
+        {"paused_at": iso(4), "resumed_at": iso(10), "by": "a"}
+    ]
+    assert summary["paused_seconds"] == 6.0
+    assert summary["running_seconds"] == 6.0
+
+    two = make_state(
+        [],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 1, "pause_requested", data={"by": "host"}),
+            ev(3, 2, "paused"),
+            ev(4, 5, "resumed"),
+            ev(5, 6, "pause_requested", data={"by": "b"}),
+            ev(6, 7, "paused"),
+            ev(7, 9, "resumed"),
+            ev(8, 10, "completed"),
+        ],
+    )
+    summary = two.summary(now=t(100))
+    assert summary["pauses"] == [
+        {"paused_at": iso(2), "resumed_at": iso(5), "by": "host"},
+        {"paused_at": iso(7), "resumed_at": iso(9), "by": "b"},
+    ]
+    assert summary["paused_seconds"] == 5.0
+    assert summary["running_seconds"] == 5.0
+
+
+def test_summary_paused_without_request_has_no_by():
+    bare = make_state([], [ev(1, 0, "run_started"), ev(2, 1, "paused")])
+    assert bare.summary(now=t(5))["pauses"] == [
+        {"paused_at": iso(1), "resumed_at": None, "by": None}
+    ]
+
+    no_data = make_state(
+        [],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 1, "pause_requested", data={"by": "host"}),
+            ev(3, 2, "pause_requested"),
+            ev(4, 3, "paused"),
+        ],
+    )
+    assert no_data.summary(now=t(5))["pauses"][0]["by"] is None
+
+    old_request = make_state(
+        [],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 1, "pause_requested", data={"by": "host"}),
+            ev(3, 2, "paused"),
+            ev(4, 3, "resumed"),
+            ev(5, 4, "paused"),
+        ],
+    )
+    assert [p["by"] for p in old_request.summary(now=t(5))["pauses"]] == [
+        "host",
+        None,
+    ]
+
+
+def test_summary_failed_then_resumed():
+    state = make_state(
+        [],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 2, "failed"),
+            ev(3, 10, "resumed"),
+            ev(4, 13, "completed"),
+        ],
+    )
+    summary = state.summary(now=t(100))
+    assert summary["pauses"] == []
+    assert summary["running_seconds"] == 5.0
+    assert summary["paused_seconds"] == 0.0
+    assert summary["status"] == "completed"
+
+
+def test_summary_running_counts_to_now():
+    events = [ev(1, 0, "run_started"), ev(2, 1, "node_started", "a")]
+    summary = make_state(["a"], events).summary(now=t(9))
+    assert summary["status"] == "running"
+    assert summary["running_seconds"] == 9.0
+    assert summary["counts"]["running"] == 1
+
+    pausing = events + [ev(3, 2, "pause_requested", data={"by": "host"})]
+    summary = make_state(["a"], pausing).summary(now=t(9))
+    assert summary["status"] == "pausing"
+    assert summary["running_seconds"] == 9.0
+    assert summary["counts"]["running"] == 1
+
+
+@pytest.mark.parametrize("end", ["paused", "failed", "cancelled"])
+def test_summary_cut_off_node_is_ready(end):
+    state = make_state(
+        ["a", "b"],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 1, "node_started", "a"),
+            ev(3, 2, "node_finished", "a", {"runtime": 1.0}),
+            ev(4, 3, "node_started", "b"),
+            ev(5, 4, end),
+        ],
+    )
+    counts = state.summary(now=t(10))["counts"]
+    assert counts == {"pending": 0, "ready": 1, "running": 0, "done": 1, "failed": 0}
+
+
+def test_summary_per_node_cycle_and_failure():
+    state = make_state(
+        ["a", "c"],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 1, "node_started", "a"),
+            ev(3, 2, "node_finished", "a", {"runtime": 0.5}),
+            ev(4, 3, "node_started", "a"),
+            ev(5, 4, "node_finished", "a", {"runtime": 0.25}),
+            ev(6, 5, "node_started", "c"),
+            ev(7, 6, "node_failed", "c", {"type": "RuntimeError", "message": "x"}),
+            ev(8, 7, "failed"),
+        ],
+    )
+    summary = state.summary(now=t(10))
+    assert summary["nodes"] == {
+        "a": {
+            "runs": 2,
+            "runtime": 0.75,
+            "last_started_at": iso(3),
+            "last_finished_at": iso(4),
+        },
+        "c": {
+            "runs": 1,
+            "runtime": 0.0,
+            "last_started_at": iso(5),
+            "last_finished_at": iso(6),
+        },
+    }
+    assert summary["counts"] == {
+        "pending": 0,
+        "ready": 0,
+        "running": 0,
+        "done": 1,
+        "failed": 1,
+    }
+
+
+def test_summary_ignores_stored_fields():
+    state = RunState(
+        run_id="r",
+        status=RunStatus.COMPLETED,
+        saved_at=START,
+        nodes={
+            "a": NodeState(
+                task="t", status=NodeStatus.DONE, runs=5, level=0, runtime=9.0
+            )
+        },
+    )
+    summary = state.summary(now=t(10))
+    assert summary["status"] == "created"
+    assert summary["nodes"] == {"a": NO_RUNS}
+    assert summary["counts"]["pending"] == 1
+    assert summary["counts"]["done"] == 0
+
+
+def test_summary_node_only_in_events():
+    state = make_state(
+        ["a"],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 1, "node_started", "z"),
+            ev(3, 2, "node_finished", "z", {"runtime": 1.0}),
+            ev(4, 3, "node_started", None),
+            ev(5, 4, "completed"),
+        ],
+    )
+    summary = state.summary(now=t(10))
+    assert list(summary["nodes"]) == ["a", "z"]
+    assert summary["nodes"]["z"]["runs"] == 1
+    assert summary["counts"] == {
+        "pending": 1,
+        "ready": 0,
+        "running": 0,
+        "done": 1,
+        "failed": 0,
+    }
+
+
+def test_summary_now_default_and_validation():
+    opened = datetime.now(timezone.utc) - timedelta(seconds=10)
+    state = RunState(
+        run_id="r",
+        status=RunStatus.PAUSED,
+        saved_at=START,
+        events=[Event(1, opened, "paused")],
+    )
+    before = datetime.now(timezone.utc)
+    summary = state.summary()
+    after = datetime.now(timezone.utc)
+    slack = (after - before).total_seconds() + 1
+    assert 10 <= summary["paused_seconds"] <= 10 + slack
+
+    with pytest.raises(ValueError):
+        state.summary(now=datetime(2026, 1, 2, 3, 4, 5))
+
+    run = make_state([], [ev(1, 0, "run_started"), ev(2, 1, "paused")])
+    plus_five = timezone(timedelta(hours=5))
+    assert run.summary(now=t(30).astimezone(plus_five)) == run.summary(now=t(30))
+
+
+def test_summary_clamps_negative():
+    early = make_state([], [ev(1, 0, "run_started"), ev(2, 10, "paused")])
+    summary = early.summary(now=t(5))
+    assert summary["paused_seconds"] == 0.0
+    assert summary["running_seconds"] == 10.0
+
+    backwards = make_state(
+        [],
+        [
+            ev(1, 10, "run_started"),
+            ev(2, 5, "paused"),
+            ev(3, 2, "resumed"),
+            ev(4, 1, "completed"),
+        ],
+    )
+    summary = backwards.summary(now=t(0))
+    assert summary["running_seconds"] == 0.0
+    assert summary["paused_seconds"] == 0.0
+
+
+def test_summary_cancelled_only_and_unknown_types():
+    cancelled = make_state([], [ev(1, 0, "cancelled")]).summary(now=t(10))
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["started_at"] is None
+    assert cancelled["running_seconds"] == 0.0
+    assert cancelled["paused_seconds"] == 0.0
+
+    events = [
+        ev(1, 0, "run_started"),
+        ev(2, 1, "node_started", "a"),
+        ev(3, 2, "node_finished", "a", {"runtime": 1.0}),
+        ev(4, 3, "completed"),
+    ]
+    with_unknown = events[:2] + [ev(9, 1.5, "checkpoint", "a", {"k": 1})] + events[2:]
+    plain = make_state(["a"], events).summary(now=t(10))
+    state = make_state(["a"], with_unknown)
+    kept = copy.deepcopy(state.events)
+    assert state.summary(now=t(10)) == plain
+    assert state.events == kept
+
+
+# --- Review Focus: summary inputs the spec implies (unit) ---------------------
+
+
+def test_summary_events_out_of_seq_order():
+    state = make_state(
+        ["a"],
+        [
+            ev(2, 1, "node_started", "a"),
+            ev(1, 0, "run_started"),
+            ev(3, 2, "node_finished", "a", {"runtime": 1.0}),
+        ],
+    )
+    summary = state.summary(now=t(10))
+    assert summary["status"] == "running"
+    assert summary["running_seconds"] == 10.0
+    assert summary["nodes"]["a"]["runs"] == 1
+    assert summary["counts"]["done"] == 1
+    assert [event.seq for event in state.events] == [2, 1, 3]
+
+
+def test_summary_int_runtime_and_missing_runtime():
+    state = make_state(
+        ["a"],
+        [
+            ev(1, 0, "run_started"),
+            ev(2, 1, "node_started", "a"),
+            ev(3, 2, "node_finished", "a", {"runtime": 0}),
+            ev(4, 3, "node_started", "a"),
+            ev(5, 4, "node_finished", "a", {"runtime": 2}),
+            ev(6, 5, "node_started", "a"),
+            ev(7, 6, "node_finished", "a"),
+            ev(8, 7, "node_started", "a"),
+            ev(9, 8, "node_finished", "a", {}),
+            ev(10, 9, "completed"),
+        ],
+    )
+    summary = state.summary(now=t(10))
+    assert summary["nodes"]["a"]["runtime"] == 2.0
+    assert isinstance(summary["nodes"]["a"]["runtime"], float)
+    json.dumps(summary, allow_nan=False)
+
+
+def test_summary_roots_without_nodes_lists_no_nodes():
+    state = RunState(
+        run_id="r", status=RunStatus.CREATED, saved_at=START, roots=["x", "y"]
+    )
+    summary = state.summary(now=t(1))
+    assert summary["nodes"] == {}
+    assert summary["counts"] == {
+        "pending": 0,
+        "ready": 0,
+        "running": 0,
+        "done": 0,
+        "failed": 0,
+    }

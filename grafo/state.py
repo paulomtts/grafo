@@ -325,6 +325,42 @@ class NodeState:
         )
 
 
+_NODE_EVENTS = ("node_started", "node_finished", "node_failed")
+_RUN_ENDS = ("completed", "failed", "cancelled")
+
+
+def _seconds(start: datetime, end: datetime) -> float:
+    """The length of an interval in seconds; never negative."""
+    return max(0.0, (end - start).total_seconds())
+
+
+def _time_or_none(value: datetime | None, name: str) -> str | None:
+    return None if value is None else _format_time(value, name)
+
+
+def _node_runtime(data: dict[str, Any] | None) -> float:
+    """`data["runtime"]` of a `node_finished` event, or 0.0 when it is missing."""
+    if not isinstance(data, Mapping):
+        return 0.0
+    return data.get("runtime", 0.0)
+
+
+def _pause_by(data: dict[str, Any] | None) -> Any:
+    """`data["by"]` of a `pause_requested` event, or None when it is missing."""
+    if not isinstance(data, Mapping):
+        return None
+    return data.get("by")
+
+
+def _new_node_stats() -> dict[str, Any]:
+    return {
+        "runs": 0,
+        "runtime": 0.0,
+        "last_started_at": None,
+        "last_finished_at": None,
+    }
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RunState:
     """
@@ -400,3 +436,119 @@ class RunState:
             errors=[ErrorState.from_dict(error) for error in data.get("errors", [])],
             events=[Event.from_dict(event) for event in data.get("events", [])],
         )
+
+    def summary(self, now: datetime | None = None) -> dict[str, Any]:
+        """
+        Run statistics computed from `events` alone (and the keys of `nodes`):
+        status, started_at, pauses, running_seconds, paused_seconds, per-node
+        runs/runtime/last times, and node counts by status. An interval still
+        open after the last event counts up to `now` (default: the current
+        UTC time). Raises ValueError for a naive `now`.
+        """
+        if now is None:
+            now = datetime.now(timezone.utc)
+        elif now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError(f"now must be an aware datetime, got naive {now!r}.")
+
+        status = RunStatus.CREATED.value
+        started_at: datetime | None = None
+        running_since: datetime | None = None
+        running_seconds = 0.0
+        paused_seconds = 0.0
+        pauses: list[dict[str, Any]] = []
+        open_pause: dict[str, Any] | None = None
+        requested_by: Any = None
+        nodes = {uuid: _new_node_stats() for uuid in self.nodes}
+        last_node_event: dict[str, str] = {}
+
+        for event in self.events:
+            kind = event.type
+            if kind in _NODE_EVENTS:
+                if event.node is None:
+                    continue
+                if event.node not in nodes:
+                    nodes[event.node] = _new_node_stats()
+                stats = nodes[event.node]
+                last_node_event[event.node] = kind
+                if kind == "node_started":
+                    stats["runs"] += 1
+                    stats["last_started_at"] = event.at
+                else:
+                    stats["last_finished_at"] = event.at
+                    if kind == "node_finished":
+                        stats["runtime"] += _node_runtime(event.data)
+            elif kind == "run_started" or kind == "resumed":
+                status = RunStatus.RUNNING.value
+                if kind == "run_started" and started_at is None:
+                    started_at = event.at
+                if running_since is None:
+                    running_since = event.at
+                if kind == "resumed" and open_pause is not None:
+                    open_pause["resumed_at"] = event.at
+                    paused_seconds += _seconds(open_pause["paused_at"], event.at)
+                    open_pause = None
+            elif kind == "pause_requested":
+                status = RunStatus.PAUSING.value
+                requested_by = _pause_by(event.data)
+            elif kind == "paused" or kind in _RUN_ENDS:
+                status = kind
+                if running_since is not None:
+                    running_seconds += _seconds(running_since, event.at)
+                    running_since = None
+                if kind == "paused" and open_pause is None:
+                    open_pause = {
+                        "paused_at": event.at,
+                        "resumed_at": None,
+                        "by": requested_by,
+                    }
+                    pauses.append(open_pause)
+                    requested_by = None
+
+        if running_since is not None:
+            running_seconds += _seconds(running_since, now)
+        if open_pause is not None:
+            paused_seconds += _seconds(open_pause["paused_at"], now)
+
+        counts = {member.value: 0 for member in NodeStatus}
+        for uuid in nodes:
+            last = last_node_event.get(uuid)
+            if last is None:
+                derived = NodeStatus.PENDING
+            elif last == "node_finished":
+                derived = NodeStatus.DONE
+            elif last == "node_failed":
+                derived = NodeStatus.FAILED
+            elif status in (RunStatus.RUNNING.value, RunStatus.PAUSING.value):
+                derived = NodeStatus.RUNNING
+            else:
+                derived = NodeStatus.READY
+            counts[derived.value] += 1
+
+        return {
+            "status": status,
+            "started_at": _time_or_none(started_at, "started_at"),
+            "pauses": [
+                {
+                    "paused_at": _format_time(pause["paused_at"], "paused_at"),
+                    "resumed_at": _time_or_none(pause["resumed_at"], "resumed_at"),
+                    "by": pause["by"],
+                }
+                for pause in pauses
+            ],
+            "running_seconds": running_seconds,
+            "paused_seconds": paused_seconds,
+            "nodes": {
+                uuid: {
+                    "runs": stats["runs"],
+                    "runtime": stats["runtime"],
+                    "last_started_at": _time_or_none(
+                        stats["last_started_at"], "last_started_at"
+                    ),
+                    "last_finished_at": _time_or_none(
+                        stats["last_finished_at"], "last_finished_at"
+                    ),
+                }
+                for uuid, stats in nodes.items()
+            },
+            "counts": counts,
+        }
