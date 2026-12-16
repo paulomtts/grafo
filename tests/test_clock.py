@@ -3,12 +3,14 @@ executor reads. `_now()` is the only place that reads it, and it always
 returns an aware UTC `datetime`. Node runtimes are measured with
 `time.perf_counter()`, so a wall-clock jump cannot make them wrong."""
 
+import asyncio
 import functools
 from datetime import date, datetime, timedelta, timezone, tzinfo
 
 import pytest
+from conftest import create_node
 
-from grafo import TreeExecutor
+from grafo import Node, TreeExecutor
 
 FIXED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
@@ -170,3 +172,71 @@ def test_bound_method_and_partial_clocks_work():
         return value
 
     assert TreeExecutor(clock=functools.partial(at, FIXED))._now() == FIXED
+
+
+async def sleep_then_return(node: Node) -> str:
+    await asyncio.sleep(0.05)
+    return node.uuid
+
+
+async def yield_twice(node: Node):
+    yield f"{node.uuid} 0"
+    yield f"{node.uuid} 1"
+
+
+async def sleep_then_fail(node: Node) -> str:
+    await asyncio.sleep(0.02)
+    raise ValueError(f"{node.uuid} failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["run", "yielding"])
+async def test_runtime_uses_perf_counter(monkeypatch, mode):
+    ticks = []
+
+    def fake_perf_counter() -> float:
+        ticks.append(None)
+        return 100.0 + 0.25 * (len(ticks) - 1)
+
+    monkeypatch.setattr("grafo.components.time.perf_counter", fake_perf_counter)
+    if mode == "run":
+        node = create_node("perf", sleep_then_return)
+        await node.run()
+    else:
+        node = create_node("perf", yield_twice)
+        async for _ in node.run_yielding():
+            pass
+    assert node.metadata.runtime == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_runtime_is_seconds_in_real_run():
+    root = create_node("root", sleep_then_return)
+    executor = TreeExecutor(uuid="tree", roots=[root])
+    await executor.run()
+    assert isinstance(root.metadata.runtime, float)
+    assert 0.04 <= root.metadata.runtime < 1.0
+
+
+@pytest.mark.asyncio
+async def test_runtime_set_when_node_fails():
+    node = create_node("bad", sleep_then_fail)
+    with pytest.raises(ValueError, match="bad failed"):
+        await node.run()
+    assert isinstance(node.metadata.runtime, float)
+    assert node.metadata.runtime >= 0.01
+
+
+@pytest.mark.asyncio
+async def test_nested_executor_runtimes_are_non_negative():
+    inner_root = create_node("inner", sleep_then_return)
+
+    async def run_inner_tree(node: Node) -> str:
+        inner = TreeExecutor(uuid="inner tree", roots=[inner_root])
+        await inner.run()
+        return node.uuid
+
+    outer_root = create_node("outer", run_inner_tree)
+    await TreeExecutor(uuid="outer tree", roots=[outer_root]).run()
+    assert inner_root.metadata.runtime >= 0.04
+    assert outer_root.metadata.runtime >= inner_root.metadata.runtime

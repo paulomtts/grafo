@@ -111,7 +111,7 @@ def metadata(self) -> Metadata:
 ```
 
 Returns a `Metadata` dataclass with:
-- `runtime`: Execution time in seconds (float)
+- `runtime`: Execution time in seconds (float), measured with `time.perf_counter()`, so a wall-clock change cannot make it wrong or negative. Set even when the run raises.
 - `level`: Depth in tree, starting from 0 for roots (int)
 
 **Example:**

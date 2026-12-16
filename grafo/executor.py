@@ -303,14 +303,14 @@ class TreeExecutor(Generic[N]):
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90mRunning {f'{self._uuid}' if self._uuid else ''} with {len(self._roots)} root node(s)...\033[0m"
         )
-        start_time = time.time()
+        start_time = time.perf_counter()
 
         await self._queue.join()
         await self.__shutdown()
         await asyncio.gather(*self._workers, return_exceptions=True)
         self.__mark_ended()
 
-        end_time = time.time()
+        end_time = time.perf_counter()
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90m{self._uuid} complete in {end_time - start_time:.2f} seconds.\033[0m"
         )
@@ -338,7 +338,7 @@ class TreeExecutor(Generic[N]):
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90mRunning {f'{self._uuid}' if self._uuid else ''} with {len(self._roots)} root node(s)...\033[0m"
         )
-        start_time = time.time()
+        start_time = time.perf_counter()
 
         while len(self._enqueued_nodes) > 0 or self._output:
             while self._output:
@@ -356,7 +356,7 @@ class TreeExecutor(Generic[N]):
             yield self._output.pop(0)
         self.__mark_ended()
 
-        end_time = time.time()
+        end_time = time.perf_counter()
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90m{self._uuid} complete in {end_time - start_time:.2f} seconds.\033[0m"
         )

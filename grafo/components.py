@@ -376,7 +376,7 @@ class Node(Generic[N]):
         Asynchronously runs the coroutine of in this node.
         """
         try:
-            start_time = time.time()
+            start_time = time.perf_counter()
             self._is_running = True
             runtime_kwargs = self._eval_kwargs(self.kwargs)
             result = await self._run_coroutine_with_timeout(runtime_kwargs)
@@ -385,7 +385,7 @@ class Node(Generic[N]):
             self._event.set()
         finally:
             self._is_running = False
-            end_time = time.time()
+            end_time = time.perf_counter()
             self.metadata = Metadata(
                 runtime=end_time - start_time, level=self.metadata.level
             )
@@ -396,7 +396,7 @@ class Node(Generic[N]):
         Asynchronously runs the coroutine of in this node.
         """
         try:
-            start_time = time.time()
+            start_time = time.perf_counter()
             self._is_running = True
             runtime_kwargs = self._eval_kwargs(self.kwargs)
             deadline = (
@@ -447,7 +447,7 @@ class Node(Generic[N]):
             self._event.set()
         finally:
             self._is_running = False
-            end_time = time.time()
+            end_time = time.perf_counter()
             self.metadata = Metadata(
                 runtime=end_time - start_time, level=self.metadata.level
             )
