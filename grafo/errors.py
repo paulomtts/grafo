@@ -43,16 +43,39 @@ class UnregisteredTaskError(Exception):
     """
 
 
+class UnserializableNodeError(Exception):
+    """
+    Exception raised when `TreeExecutor.snapshot()` cannot save a node: its coroutine or one of its hooks is not registered, or two different nodes share one uuid.
+
+    `node` is the uuid of the node that cannot be saved (the parent's uuid for a forward hook). `slot` names the part of the node, for example `coroutine`, `on_after_run`, `on_before_forward['b']` or `uuid`.
+    """
+
+    def __init__(self, message: str, *, node: str, slot: str) -> None:
+        super().__init__(message)
+        self.node = node
+        self.slot = slot
+
+
 class UnserializableValueError(Exception):
     """
     Exception raised when a value cannot be encoded to JSON-safe data, or data cannot be decoded back.
 
     `path` names where the value sits inside the top-level value, for example `$['kwargs']['router_node'][1]`.
+    `node` and `slot` are set when `TreeExecutor.snapshot()` raises it: the uuid of the node and the part of the node (for example `kwargs` or `on_after_run.kwargs`) that holds the value. Otherwise they are None.
     """
 
-    def __init__(self, message: str, *, path: str) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str,
+        node: str | None = None,
+        slot: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.path = path
+        self.node = node
+        self.slot = slot
 
 
 class UnsupportedSchemaError(ValueError):

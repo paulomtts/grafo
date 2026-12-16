@@ -2,6 +2,7 @@ from ._internal.encoding import Codec
 from .components import Chunk, Node
 from .errors import (
     UnregisteredTaskError,
+    UnserializableNodeError,
     UnserializableValueError,
     UnsupportedSchemaError,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "TaskRegistry",
     "TreeExecutor",
     "UnregisteredTaskError",
+    "UnserializableNodeError",
     "UnserializableValueError",
     "UnsupportedSchemaError",
     "hook",
