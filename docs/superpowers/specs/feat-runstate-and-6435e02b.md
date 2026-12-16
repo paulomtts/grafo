@@ -326,6 +326,7 @@ status comes from its last node event:
 
 **Shape** (key order as listed):
 
+<!-- fmt:off -->
 ```python
 {
     "status": "paused",
