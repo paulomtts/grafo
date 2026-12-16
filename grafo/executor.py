@@ -303,6 +303,61 @@ def _wire_edge(edge: EdgeState, nodes: dict[str, Node], codec: Codec | None) -> 
         parent._forward_map[child.uuid] = (edge.forward, hook)
 
 
+def _ready_nodes(roots: list[Node], events: list[Event]) -> list[Node]:
+    """
+    The nodes `resume()` queues, worked out from the graph and the event log
+    only. Pure: reads the nodes and the events and changes nothing.
+
+    The graph is every node reached from `roots` through `children`. The
+    parents of a node are the other graph nodes that hold it in their
+    `children` (a node is not its own parent, so a self-loop never makes a
+    node ready). With S and F the `seq` of a node's last `node_started` and
+    `node_finished` event (0 when there is none), a node is ready when:
+
+    - A: its status is FAILED;
+    - B: S > 0 and F < S (its last run started and did not finish);
+    - C: it is a root and S == 0 (a root that never ran);
+    - D: it has a parent and every parent's F is greater than its S.
+
+    Returns them in breadth-first order: the roots in order, then each node's
+    children in list order, each node at its first visit.
+    """
+    graph: dict[Node, list[Node]] = {}
+    queue: deque[Node] = deque(roots)
+    while queue:
+        node = queue.popleft()
+        if node in graph:
+            continue
+        graph[node] = []
+        queue.extend(node.children)
+    for node in graph:
+        for child in dict.fromkeys(node.children):
+            if child is not node:
+                graph[child].append(node)
+    started: dict[str, int] = {}
+    finished: dict[str, int] = {}
+    for event in events:
+        if event.node is None:
+            continue
+        if event.type == "node_started":
+            started[event.node] = max(started.get(event.node, 0), event.seq)
+        elif event.type == "node_finished":
+            finished[event.node] = max(finished.get(event.node, 0), event.seq)
+    root_set = set(roots)
+    ready = []
+    for node, parents in graph.items():
+        last_start = started.get(node.uuid, 0)
+        last_finish = finished.get(node.uuid, 0)
+        if (
+            node.status is NodeStatus.FAILED
+            or (last_start > 0 and last_finish < last_start)
+            or (node in root_set and last_start == 0)
+            or (parents and all(finished.get(p.uuid, 0) > last_start for p in parents))
+        ):
+            ready.append(node)
+    return ready
+
+
 class TreeExecutor(Generic[N]):
     """
     Processes a tree of nodes concurrently. Rules:
