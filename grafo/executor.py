@@ -540,6 +540,9 @@ class TreeExecutor(Generic[N]):
             and `node_failed` event and once when the run ends; two calls
             never overlap, and a slow save slows the tree. An exception from
             it is recorded in `errors` and fails the run like a node error.
+            When it is set, `run()`, `yielding()` and `resume()` first call
+            `validate()`, so a tree that a checkpoint cannot save fails with
+            `ValidationError` before any node starts.
     """
 
     def __init__(
@@ -1108,7 +1111,13 @@ class TreeExecutor(Generic[N]):
     async def run(self) -> list[Node[N] | Chunk[N]]:
         """C = TypeVar("C")
         Runs the tree with the specified number of workers.
+
+        Raises:
+            ValidationError: `on_checkpoint` is set and `validate()` found a
+                problem. Raised before any node starts; nothing changes.
         """
+        if self._on_checkpoint is not None:
+            self.validate()
         levels = []
         for root in self._roots:
             levels.append(root.metadata.level)
@@ -1164,6 +1173,9 @@ class TreeExecutor(Generic[N]):
             RunStatusError: the status is not FAILED or PAUSED, and this is
                 not an executor that `restore()` built from a `running` state
                 and that no `resume()` has started on yet. Nothing changes.
+            ValidationError: `on_checkpoint` is set and `validate()` found a
+                problem. Checked after the status; nothing changes, so a
+                crash save can still be resumed once the problem is fixed.
             TypeError: the clock did not return a `datetime.datetime`.
             ValueError: the clock returned a naive datetime.
             Any error the clock raises. On a clock error nothing changes.
@@ -1176,6 +1188,8 @@ class TreeExecutor(Generic[N]):
                 f"only 'failed' and 'paused' runs can be resumed.",
                 status=status,
             )
+        if self._on_checkpoint is not None:
+            self.validate()
         # ? REASON: read the clock before anything changes, so a failing clock
         # leaves the executor untouched.
         resumed_at = self._now()
@@ -1218,7 +1232,14 @@ class TreeExecutor(Generic[N]):
     ) -> AsyncGenerator[Node[N] | Chunk[N], None]:
         """
         Runs the tree with the specified number of workers and yields results as they are set.
+
+        Raises:
+            ValidationError: `on_checkpoint` is set and `validate()` found a
+                problem. Raised by the first `__anext__()`, before any node
+                starts; nothing changes.
         """
+        if self._on_checkpoint is not None:
+            self.validate()
         levels = []
         for root in self._roots:
             levels.append(root.metadata.level)

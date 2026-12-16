@@ -26,7 +26,7 @@ from grafo import (
     RunStatusError,
     TaskRegistry,
     TreeExecutor,
-    UnserializableNodeError,
+    UnserializableValueError,
 )
 
 START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -679,10 +679,15 @@ async def test_failing_terminal_call_after_stop():
 
 @pytest.mark.asyncio
 async def test_snapshot_failure_inside_checkpoint_fails_the_run():
-    async def unregistered() -> str:
-        return "x"
+    # ? REASON: the node returns an output that cannot be encoded. An
+    # unregistered task is not used any more: `run()` now rejects it with
+    # ValidationError before any node starts. `validate()` cannot see an
+    # output before the run, so this failure still happens inside a checkpoint.
+    async def returns_object() -> object:
+        return object()
 
-    a = Node(unregistered, uuid="a", timeout=5)
+    TaskRegistry.register("returns_object", returns_object)
+    a = Node(returns_object, uuid="a", timeout=5)
     recorder = Recorder()
     executor = TreeExecutor(
         uuid="run-12", roots=[a], clock=TickClock(), on_checkpoint=recorder
@@ -694,7 +699,8 @@ async def test_snapshot_failure_inside_checkpoint_fails_the_run():
     assert recorder.calls == []  # snapshot() fails before the hook is called
     # One error from the call after `node_finished a`, one from the terminal call.
     assert len(executor.errors) == 2
-    assert all(isinstance(e, UnserializableNodeError) for e in executor.errors)
+    assert all(isinstance(e, UnserializableValueError) for e in executor.errors)
+    assert all(e.slot == "output" for e in executor.errors)
     assert [e.type for e in executor.events] == [
         "run_started",
         "node_started",

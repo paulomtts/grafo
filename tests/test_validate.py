@@ -24,6 +24,7 @@ from grafo import (
     NodeStatus,
     RunState,
     RunStatus,
+    RunStatusError,
     TaskRegistry,
     TreeExecutor,
     UnserializableNodeError,
@@ -528,3 +529,222 @@ async def test_validate_inside_a_running_node_changes_nothing():
         "node_finished",
         "completed",
     ]
+
+
+# --- the automatic check in run(), yielding() and resume() (integration) ---------
+
+
+async def invalid_chain(counts: dict[str, int]) -> tuple[Node, Node]:
+    """`a -> b`: `a` counts its calls in `counts["a"]`; `b`'s coroutine,
+    `plain_b`, is not registered (register it to fix the tree)."""
+
+    async def counted(**kwargs: Any) -> str:
+        counts["a"] = counts.get("a", 0) + 1
+        return "a"
+
+    TaskRegistry.register("a", counted)
+    a = Node(counted, uuid="a", timeout=5)
+    b = Node(plain_b, uuid="b", timeout=5)
+    await a.connect(b)
+    return a, b
+
+
+async def plain_b(**kwargs: Any) -> str:
+    """`b`'s coroutine in `invalid_chain()`; registered only to fix the tree."""
+    return "b"
+
+
+@pytest.mark.asyncio
+async def test_run_validates_before_any_node_starts():
+    counts: dict[str, int] = {}
+    a, b = await invalid_chain(counts)
+    clock = TickClock()
+    recorder = Recorder()
+    executor = TreeExecutor(
+        uuid="run-v", roots=[a], clock=clock, on_checkpoint=recorder
+    )
+
+    with pytest.raises(ValidationError) as info:
+        await asyncio.wait_for(executor.run(), timeout=3.0)
+
+    assert where(info.value.problems) == [("b", "coroutine")]
+    assert executor.status is RunStatus.CREATED
+    assert executor.events == []
+    assert executor.errors == []
+    assert [a.runs, b.runs] == [0, 0]
+    assert [a.status, b.status] == [NodeStatus.PENDING, NodeStatus.PENDING]
+    assert counts == {}
+    assert clock.calls == 0
+    assert recorder.states == []
+
+    TaskRegistry.register("b", plain_b)
+    await asyncio.wait_for(executor.run(), timeout=3.0)
+
+    assert executor.status is RunStatus.COMPLETED
+    assert counts == {"a": 1}
+    assert [a.runs, b.runs] == [1, 1]
+    first = executor.events[0]
+    assert (first.seq, first.type) == (1, "run_started")
+    assert recorder.states[-1].status is RunStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_yielding_validates_before_any_node_starts():
+    counts: dict[str, int] = {}
+    a, b = await invalid_chain(counts)
+    clock = TickClock()
+    recorder = Recorder()
+    executor = TreeExecutor(
+        uuid="run-v", roots=[a], clock=clock, on_checkpoint=recorder
+    )
+    results = executor.yielding()
+
+    with pytest.raises(ValidationError) as info:
+        await asyncio.wait_for(results.__anext__(), timeout=3.0)
+
+    assert where(info.value.problems) == [("b", "coroutine")]
+    assert executor.status is RunStatus.CREATED
+    assert executor.events == []
+    assert executor.errors == []
+    assert [a.runs, b.runs] == [0, 0]
+    assert [a.status, b.status] == [NodeStatus.PENDING, NodeStatus.PENDING]
+    assert counts == {}
+    assert clock.calls == 0
+    assert recorder.states == []
+
+    TaskRegistry.register("b", plain_b)
+    out: list[Any] = []
+
+    async def read() -> None:
+        async for item in executor.yielding():
+            out.append(item)
+
+    await asyncio.wait_for(read(), timeout=3.0)
+
+    assert executor.status is RunStatus.COMPLETED
+    assert out == [a, b]
+
+
+@pytest.mark.asyncio
+async def test_resume_validates_before_anything_changes():
+    attempts: list[int] = []
+
+    async def flaky(**kwargs: Any) -> str:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("first call fails")
+        return "b"
+
+    TaskRegistry.register("b", flaky)
+    a = Node(registered_task("a"), uuid="a", timeout=5)
+    b = Node(flaky, uuid="b", timeout=5)
+    await a.connect(b)
+    clock = TickClock()
+    recorder = Recorder()
+    executor = TreeExecutor(
+        uuid="run-v", roots=[a], clock=clock, on_checkpoint=recorder
+    )
+    await asyncio.wait_for(executor.run(), timeout=3.0)
+    assert executor.status is RunStatus.FAILED
+    b.kwargs["bad"] = object()
+    events_before = executor.events
+    errors_before = list(executor.errors)
+    saves_before = len(recorder.states)
+    clock_before = clock.calls
+
+    with pytest.raises(ValidationError) as info:
+        await asyncio.wait_for(executor.resume(), timeout=3.0)
+
+    assert where(info.value.problems) == [("b", "kwargs")]
+    assert executor.status is RunStatus.FAILED
+    assert executor.events == events_before
+    assert executor.errors == errors_before
+    assert len(recorder.states) == saves_before
+    assert clock.calls == clock_before
+    assert [a.runs, b.runs] == [1, 1]
+    assert b.status is NodeStatus.FAILED
+    assert len(attempts) == 1
+
+    del b.kwargs["bad"]
+    out = await asyncio.wait_for(executor.resume(), timeout=3.0)
+
+    assert out == [b]
+    assert executor.status is RunStatus.COMPLETED
+    assert len(attempts) == 2
+
+
+@pytest.mark.asyncio
+async def test_resume_of_crash_save_validates_and_can_retry():
+    registered_task("slow")
+    state = RunState(
+        run_id="run-crash",
+        status=RunStatus.RUNNING,
+        saved_at=START,
+        roots=["a"],
+        nodes={"a": saved_node("slow", status=NodeStatus.READY, runs=1)},
+        events=log(("run_started", None), ("node_started", "a")),
+    )
+    clock = TickClock()
+    recorder = Recorder()
+    executor = TreeExecutor.restore(state, clock=clock, on_checkpoint=recorder)
+    coroutine = executor.roots[0].coroutine
+    TaskRegistry.clear()  # the ready node's coroutine is no longer registered
+    events_before = executor.events
+
+    with pytest.raises(ValidationError) as info:
+        await asyncio.wait_for(executor.resume(), timeout=3.0)
+
+    assert where(info.value.problems) == [("a", "coroutine")]
+    assert executor.status is RunStatus.RUNNING
+    assert executor.events == events_before
+    assert clock.calls == 0
+    assert recorder.states == []
+
+    TaskRegistry.register("slow", coroutine)
+    out = await asyncio.wait_for(executor.resume(), timeout=3.0)
+
+    assert out == [executor.roots[0]]
+    assert executor.status is RunStatus.COMPLETED
+    assert executor.roots[0].runs == 2
+
+
+@pytest.mark.asyncio
+async def test_resume_status_check_comes_first():
+    a = Node(registered_task("a"), uuid="a", timeout=5)
+    executor = TreeExecutor(uuid="run-v", roots=[a], on_checkpoint=Recorder())
+    await asyncio.wait_for(executor.run(), timeout=3.0)
+    assert executor.status is RunStatus.COMPLETED
+    a.kwargs["bad"] = object()
+    assert where(problems_of(executor)) == [("a", "kwargs")]
+
+    with pytest.raises(RunStatusError):
+        await asyncio.wait_for(executor.resume(), timeout=3.0)
+
+
+@pytest.mark.asyncio
+async def test_no_validation_without_on_checkpoint():
+    counts: dict[str, int] = {}
+    a, b = await invalid_chain(counts)
+    executor = TreeExecutor(uuid="run-v", roots=[a], clock=TickClock())
+
+    out = await asyncio.wait_for(executor.run(), timeout=3.0)
+
+    assert out == [a, b]
+    assert executor.status is RunStatus.COMPLETED
+    assert [a.runs, b.runs] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_no_roots_fails_as_before_with_on_checkpoint():
+    with_hook = TreeExecutor(uuid="run-v", on_checkpoint=Recorder())
+    without_hook = TreeExecutor(uuid="run-w")
+
+    assert with_hook.validate() is None
+    with pytest.raises(ValueError) as expected:
+        await asyncio.wait_for(without_hook.run(), timeout=3.0)
+    with pytest.raises(ValueError) as actual:
+        await asyncio.wait_for(with_hook.run(), timeout=3.0)
+
+    assert str(actual.value) == str(expected.value)
+    assert with_hook.status is RunStatus.CREATED
+    assert with_hook.events == []
