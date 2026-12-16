@@ -9,7 +9,7 @@ from uuid import uuid4
 from grafo._internal import logger
 
 from .components import Chunk, Node
-from .state import RunStatus
+from .state import NodeStatus, RunStatus
 
 N = TypeVar("N")
 
@@ -135,6 +135,12 @@ class TreeExecutor(Generic[N]):
                     f"Removed {workers_to_remove} workers. Current workers: {len(self._workers)}"
                 )
 
+    def __enqueue(self, node: Node) -> None:
+        """Puts a node on the work queue and marks it READY."""
+        node.status = NodeStatus.READY
+        self._enqueued_nodes.add(node)
+        self._queue.put_nowait(node)
+
     async def __worker(self):
         """
         A worker that executes the work contained in a Node.
@@ -153,6 +159,8 @@ class TreeExecutor(Generic[N]):
                 continue
 
             self._busy += 1
+            node.status = NodeStatus.RUNNING
+            node.runs += 1
             try:
                 # Run the node
                 logger.info(
@@ -164,6 +172,7 @@ class TreeExecutor(Generic[N]):
                 else:
                     await node.run()
                     self._output.append(node)
+                node.status = NodeStatus.DONE
 
                 # Enqueue children only when all of each child's parents have completed
                 for child in node.children:
@@ -172,12 +181,12 @@ class TreeExecutor(Generic[N]):
                     if child not in self._enqueued_nodes and all(
                         e.is_set() for e in child._parent_events
                     ):
-                        self._enqueued_nodes.add(child)
-                        self._queue.put_nowait(child)
+                        self.__enqueue(child)
                 logger.info(
                     f"{'|   ' * (node.metadata.level - 1) + ('|   ' if node.metadata.level > 0 else '')}\033[92m\033[4mCompleted\033[0m {node} in {node.metadata.runtime} seconds"
                 )
             except Exception as e:  # noqa: BLE001 - isolate failing node coroutines; errors are recorded in executor.errors
+                node.status = NodeStatus.FAILED
                 self._errors.append(e)
                 logger.error(
                     f"{'|   ' * (node.metadata.level - 1) + ('|---' if node.metadata.level > 0 else '')}\033[4;31mError\033[0m on {node}: {e}",
@@ -253,8 +262,7 @@ class TreeExecutor(Generic[N]):
         levels = []
         for root in self._roots:
             levels.append(root.metadata.level)
-            self._queue.put_nowait(root)
-            self._enqueued_nodes.add(root)
+            self.__enqueue(root)
         base_level = min(levels)
 
         await self.__set_initial_workers()
@@ -289,8 +297,7 @@ class TreeExecutor(Generic[N]):
         levels = []
         for root in self._roots:
             levels.append(root.metadata.level)
-            self._queue.put_nowait(root)
-            self._enqueued_nodes.add(root)
+            self.__enqueue(root)
         base_level = min(levels)
 
         await self.__set_initial_workers()

@@ -121,6 +121,48 @@ print(f"Executed in {node.metadata.runtime}s")
 print(f"Tree level: {node.metadata.level}")
 ```
 
+### status
+
+```python
+status: NodeStatus
+```
+
+Where the node is in a `TreeExecutor` run. A plain attribute: read it at any time, during or after a run. Reading it never raises.
+
+| Value | Meaning |
+|---|---|
+| `NodeStatus.PENDING` (`"pending"`) | Never put on the executor's work queue. Every new node starts here. |
+| `NodeStatus.READY` (`"ready"`) | On the work queue, or taken off it and discarded without starting because a failure or `stop_tree()` stopped the run first. |
+| `NodeStatus.RUNNING` (`"running"`) | A worker started it and its run has not ended. |
+| `NodeStatus.DONE` (`"done"`) | Its last run ended without an exception. |
+| `NodeStatus.FAILED` (`"failed"`) | Its last run raised an exception (coroutine, timeout, type mismatch, hook or `on_before_forward` callback). |
+
+Rules:
+
+- Only the executor changes `status`. Calling `node.run()` directly does not change it.
+- `RUNNING` is set before any user code of the run, including `on_before_run`, so a coroutine that reads its own `node.status` sees `RUNNING`.
+- `DONE` is set after the whole run, including `on_after_run`, and before the children are queued, so a child that reads its parent's status sees `DONE`.
+- A node the run never queued (a branch a hook disconnected, a join whose parents did not all finish, the descendants of a failed node) stays `PENDING`.
+- A node in a cycle goes `READY → RUNNING → DONE` again on each run.
+
+`NodeStatus` subclasses `str`, so `node.status == "done"` works and `json.dumps(node.status)` gives `'"done"'`. Use `node.status.value` for the plain string.
+
+**Example:**
+```python
+from grafo import NodeStatus
+
+await executor.run()
+failed = [n for n in nodes if n.status is NodeStatus.FAILED]
+```
+
+### runs
+
+```python
+runs: int
+```
+
+How many times the executor started this node. `0` for a new node. It counts starts, not successes: a start that fails still counts. The executor never resets or decreases it. A node in a cycle that runs twice ends with `runs == 2`. Inside the node's own coroutine, `node.runs` already counts the current start (`1` on the first run).
+
 ### parents
 
 ```python
