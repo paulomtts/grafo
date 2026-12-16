@@ -5,7 +5,7 @@ import time
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 from grafo._internal import logger
@@ -61,6 +61,7 @@ class TreeExecutor(Generic[N]):
         self._stop_sentinels = 0
         self._status: RunStatus = RunStatus.CREATED
         self._events: list[Event] = []
+        self._terminal_logged = False  # ? REASON: one terminal event per executor
 
     def __repr__(self):
         expression = (
@@ -126,6 +127,28 @@ class TreeExecutor(Generic[N]):
                 f"clock must return a timezone-aware datetime, got naive {result!r}"
             )
         return result.astimezone(timezone.utc)
+
+    def __stamp(self) -> datetime:
+        """Reads the clock once for one event."""
+        return self._now()
+
+    def __append(
+        self,
+        at: datetime,
+        kind: str,
+        node: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        """Appends one event. Synchronous, so seq never has a gap or a duplicate."""
+        self._events.append(
+            Event(seq=len(self._events) + 1, at=at, type=kind, node=node, data=data)
+        )
+
+    def __log(
+        self, kind: str, node: str | None = None, data: dict[str, Any] | None = None
+    ) -> None:
+        """Reads the clock and appends one event."""
+        self.__append(self.__stamp(), kind, node, data)
 
     def __branch_depth_first_search(
         self, node: Node, expression: str = "", leaf_nodes: list[Node] | None = None
@@ -205,6 +228,7 @@ class TreeExecutor(Generic[N]):
             node.status = NodeStatus.RUNNING
             node.runs += 1
             try:
+                self.__log("node_started", node.uuid)
                 # Run the node
                 logger.info(
                     f"{'|   ' * node.metadata.level}\033[4m\033[93mRunning\033[0m {node}"
@@ -216,6 +240,9 @@ class TreeExecutor(Generic[N]):
                     await node.run()
                     self._output.append(node)
                 node.status = NodeStatus.DONE
+                self.__log(
+                    "node_finished", node.uuid, {"runtime": node.metadata.runtime}
+                )
 
                 # Enqueue children only when all of each child's parents have completed
                 for child in node.children:
@@ -230,6 +257,11 @@ class TreeExecutor(Generic[N]):
                 )
             except Exception as e:  # noqa: BLE001 - isolate failing node coroutines; errors are recorded in executor.errors
                 node.status = NodeStatus.FAILED
+                self.__log(
+                    "node_failed",
+                    node.uuid,
+                    {"type": type(e).__name__, "message": str(e)},
+                )
                 self._errors.append(e)
                 logger.error(
                     f"{'|   ' * (node.metadata.level - 1) + ('|---' if node.metadata.level > 0 else '')}\033[4;31mError\033[0m on {node}: {e}",
@@ -268,9 +300,14 @@ class TreeExecutor(Generic[N]):
         self._stop_sentinels = max(self._stop_sentinels, len(self._workers))
 
     def __mark_running(self):
-        """CREATED -> RUNNING. A run stopped before it started stays CANCELLED."""
+        """
+        CREATED -> RUNNING, and appends `run_started`. A run stopped before it
+        started stays CANCELLED and appends nothing.
+        """
         if self._status is RunStatus.CREATED:
+            at = self.__stamp()
             self._status = RunStatus.RUNNING
+            self.__append(at, "run_started")
 
     def __mark_ended(self):
         """
@@ -278,12 +315,17 @@ class TreeExecutor(Generic[N]):
         even after a user stop. Otherwise RUNNING becomes COMPLETED and
         CANCELLED stays CANCELLED. A terminal status never changes again.
         """
+        if self._terminal_logged:
+            return
         if self._status not in (RunStatus.RUNNING, RunStatus.CANCELLED):
             return
+        at = self.__stamp()  # ? REASON: before the decision, so a clock error FAILs
         if self._errors:
             self._status = RunStatus.FAILED
         elif self._status is RunStatus.RUNNING:
             self._status = RunStatus.COMPLETED
+        self._terminal_logged = True
+        self.__append(at, self._status.value)
 
     async def stop_tree(self) -> None:
         """
