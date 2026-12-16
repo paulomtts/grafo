@@ -23,7 +23,8 @@ TreeExecutor(
     *,
     uuid: str,
     description: Optional[str] = None,
-    roots: Optional[list[Node]] = None
+    roots: Optional[list[Node]] = None,
+    clock: Optional[Callable[[], datetime]] = None,
 )
 ```
 
@@ -34,6 +35,7 @@ TreeExecutor(
 | `uuid` | `str` | Required | Unique identifier for the executor |
 | `description` | `Optional[str]` | `None` | Optional description of the tree |
 | `roots` | `Optional[list[Node]]` | `None` | List of root nodes to start execution from |
+| `clock` | `Optional[Callable[[], datetime]]` | `None` | Source of wall-clock time, called with no arguments. `None` uses `datetime.now(timezone.utc)`. It must return a timezone-aware `datetime`, which the executor converts to UTC; a naive one raises `ValueError` and a non-`datetime` raises `TypeError` when time is read. In this version nothing reads it yet; the event log will. |
 
 ### Example
 

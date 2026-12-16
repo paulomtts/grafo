@@ -2,7 +2,8 @@ import asyncio
 import asyncio.log
 import inspect
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
+from datetime import datetime, timezone
 from typing import Generic, TypeVar
 from uuid import uuid4
 
@@ -26,6 +27,10 @@ class TreeExecutor(Generic[N]):
         uuid: The UUID of the executor.
         description: The description of the executor.
         roots: The root node(s) of the tree. Can be a single Node or a list of Nodes.
+        clock: Optional; a callable with no arguments that returns the current
+            time as a timezone-aware datetime. Defaults to
+            `datetime.now(timezone.utc)`. The executor reads wall-clock time only
+            through it, converted to UTC. It is not called at construction.
     """
 
     def __init__(
@@ -33,10 +38,12 @@ class TreeExecutor(Generic[N]):
         uuid: str | None = None,
         description: str | None = "",
         roots: list[Node] | None = None,
+        clock: Callable[[], datetime] | None = None,
     ):
         self._uuid = uuid or str(uuid4())
         self._description = description
         self._roots = roots or []
+        self._clock = clock
 
         self._workers = []
         self._busy = 0  # ? REASON: workers currently inside node.run(), never removable
@@ -83,6 +90,28 @@ class TreeExecutor(Generic[N]):
     def status(self) -> RunStatus:
         """Where the run is. Read-only; reading it never changes state."""
         return self._status
+
+    def _now(self) -> datetime:
+        """
+        The current time as an aware UTC datetime. The only place the executor
+        reads wall-clock time. Calls the clock once.
+
+        Raises:
+            TypeError: the clock did not return a `datetime.datetime`.
+            ValueError: the clock returned a naive datetime.
+        """
+        if self._clock is None:
+            return datetime.now(timezone.utc)
+        result = self._clock()
+        if not isinstance(result, datetime):
+            raise TypeError(
+                f"clock must return a datetime.datetime, got {type(result).__name__}"
+            )
+        if result.tzinfo is None or result.utcoffset() is None:
+            raise ValueError(
+                f"clock must return a timezone-aware datetime, got naive {result!r}"
+            )
+        return result.astimezone(timezone.utc)
 
     def __branch_depth_first_search(
         self, node: Node, expression: str = "", leaf_nodes: list[Node] | None = None
