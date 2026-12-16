@@ -16,11 +16,14 @@ from grafo._internal.encoding import Codec, decode, encode
 
 from .components import Chunk, Node
 from .errors import (
+    ForwardingOverrideError,
+    ForwardingParameterError,
     RestoredError,
     RunStatusError,
     UnregisteredTaskError,
     UnserializableNodeError,
     UnserializableValueError,
+    ValidationError,
 )
 from .registry import HookRegistry, TaskRegistry
 from .state import (
@@ -44,6 +47,48 @@ _TERMINAL_EVENTS = ("completed", "failed", "cancelled")
 def _label(fn: Any) -> str:
     """A function's `__qualname__`, or its repr when it has none."""
     return getattr(fn, "__qualname__", None) or repr(fn)
+
+
+def _unregistered_task_error(uuid: str, coroutine: Any) -> UnserializableNodeError:
+    """The error for node `uuid` whose coroutine is not in TaskRegistry."""
+    return UnserializableNodeError(
+        f"Cannot save node {uuid!r}, coroutine: {_label(coroutine)} is "
+        f"not registered in the task registry; register it with @grafo.task.",
+        node=uuid,
+        slot="coroutine",
+    )
+
+
+def _unregistered_hook_error(
+    uuid: str, slot: str, callback: Any
+) -> UnserializableNodeError:
+    """The error for hook `slot` of node `uuid` when HookRegistry lacks it."""
+    return UnserializableNodeError(
+        f"Cannot save node {uuid!r}, {slot}: {_label(callback)} is not "
+        f"registered in the hook registry; register it with @grafo.hook.",
+        node=uuid,
+        slot=slot,
+    )
+
+
+def _duplicate_uuid_error(uuid: str) -> UnserializableNodeError:
+    """The error for two different nodes that share the uuid `uuid`."""
+    return UnserializableNodeError(
+        f"Cannot save node {uuid!r}, uuid: two different "
+        f"nodes share the uuid {uuid!r}.",
+        node=uuid,
+        slot="uuid",
+    )
+
+
+def _output_of(node: Node) -> Any:
+    """
+    The output a save stores: the chunk list for an async generator
+    coroutine, else the return value.
+    """
+    if inspect.isasyncgenfunction(node.coroutine):
+        return node._aggregated_output
+    return node._output
 
 
 def _save_value(
@@ -81,12 +126,7 @@ def _save_hook(
     try:
         name = HookRegistry.name_of(callback)
     except UnregisteredTaskError as exc:
-        raise UnserializableNodeError(
-            f"Cannot save node {uuid!r}, {slot}: {_label(callback)} is not "
-            f"registered in the hook registry; register it with @grafo.hook.",
-            node=uuid,
-            slot=slot,
-        ) from exc
+        raise _unregistered_hook_error(uuid, slot, callback) from exc
     kwargs = _save_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found)
     return HookState(hook=name, kwargs=kwargs)
 
@@ -103,18 +143,9 @@ def _save_node(
     try:
         task_name = TaskRegistry.name_of(node.coroutine)
     except UnregisteredTaskError as exc:
-        raise UnserializableNodeError(
-            f"Cannot save node {uuid!r}, coroutine: {_label(node.coroutine)} is "
-            f"not registered in the task registry; register it with @grafo.task.",
-            node=uuid,
-            slot="coroutine",
-        ) from exc
+        raise _unregistered_task_error(uuid, node.coroutine) from exc
     kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found)
-    if inspect.isasyncgenfunction(node.coroutine):
-        output = node._aggregated_output
-    else:
-        output = node._output
-    saved_output = _save_value(uuid, "output", output, codec, found)
+    saved_output = _save_value(uuid, "output", _output_of(node), codec, found)
     hooks = {
         slot: _save_hook(uuid, slot, getattr(node, slot), codec, found)
         for slot in _NODE_HOOK_SLOTS
@@ -150,6 +181,114 @@ def _save_node(
         **hooks,
     )
     return state, edges
+
+
+def _check_value(
+    uuid: str,
+    slot: str,
+    value: Any,
+    codec: Codec | None,
+    found: list[Node],
+    problems: list[Exception],
+) -> None:
+    """
+    `_save_value()` that appends its UnserializableValueError to `problems`
+    instead of raising. Nodes met before a failing path stay in `found`.
+    """
+    try:
+        _save_value(uuid, slot, value, codec, found)
+    except UnserializableValueError as exc:
+        problems.append(exc)
+
+
+def _check_hook(
+    uuid: str,
+    slot: str,
+    prop: tuple[Callable[..., Any], dict[str, Any] | None] | None,
+    codec: Codec | None,
+    found: list[Node],
+    problems: list[Exception],
+) -> None:
+    """
+    Checks one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or
+    nothing when it is None: the callback is registered (slot `slot`) and
+    the fixed kwargs can be encoded (slot `<slot>.kwargs`). Both are checked.
+    """
+    if prop is None:
+        return
+    callback, fixed_kwargs = prop
+    try:
+        HookRegistry.name_of(callback)
+    except UnregisteredTaskError:
+        problems.append(_unregistered_hook_error(uuid, slot, callback))
+    _check_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems)
+
+
+def _check_forward(
+    parent: Node,
+    child: Node,
+    name: str,
+    ran: set[str | None],
+    problems: list[Exception],
+) -> None:
+    """
+    Checks that `parent` can forward its output into `child` as `name`: no
+    kwarg of `child` already has that name (only when `parent` never started,
+    so `ran` does not hold its uuid), and `child`'s coroutine accepts it.
+    """
+    uuid = parent.uuid
+    slot = f"forward[{child.uuid!r}]"
+    if name in child.kwargs and uuid not in ran:
+        problems.append(
+            ForwardingOverrideError(
+                f"Cannot run node {uuid!r}, {slot}: node {child.uuid!r} already "
+                f"has a kwarg {name!r}, so the forwarded output would override it.",
+                node=uuid,
+                slot=slot,
+            )
+        )
+    try:
+        child._validate_forward_param_name(name)
+    except ForwardingParameterError:
+        problems.append(
+            ForwardingParameterError(
+                f"Cannot run node {uuid!r}, {slot}: {_label(child.coroutine)} of "
+                f"node {child.uuid!r} has no parameter {name!r}.",
+                node=uuid,
+                slot=slot,
+            )
+        )
+
+
+def _check_node(
+    node: Node,
+    codec: Codec | None,
+    found: list[Node],
+    ran: set[str | None],
+    problems: list[Exception],
+) -> None:
+    """
+    Checks one node slot by slot, in the order `_save_node()` saves them,
+    and then each forward edge. Appends every problem to `problems` and
+    each Node met while encoding to `found`.
+    """
+    uuid = node.uuid
+    try:
+        TaskRegistry.name_of(node.coroutine)
+    except UnregisteredTaskError:
+        problems.append(_unregistered_task_error(uuid, node.coroutine))
+    _check_value(uuid, "kwargs", node.kwargs, codec, found, problems)
+    _check_value(uuid, "output", _output_of(node), codec, found, problems)
+    for slot in _NODE_HOOK_SLOTS:
+        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems)
+    for child in node.children:
+        target = node._forward_map.get(child.uuid)
+        if target is None:
+            continue
+        name, prop = target
+        slot = f"on_before_forward[{child.uuid!r}]"
+        _check_hook(uuid, slot, prop, codec, found, problems)
+        _check_forward(node, child, name, ran, problems)
 
 
 def _save_error(error: Exception, node: str | None) -> ErrorState:
@@ -584,12 +723,7 @@ class TreeExecutor(Generic[N]):
             known = saved.get(node.uuid)
             if known is not None:
                 if known is not node:
-                    raise UnserializableNodeError(
-                        f"Cannot save node {node.uuid!r}, uuid: two different "
-                        f"nodes share the uuid {node.uuid!r}.",
-                        node=node.uuid,
-                        slot="uuid",
-                    )
+                    raise _duplicate_uuid_error(node.uuid)
                 continue
             found: list[Node] = []
             nodes[node.uuid], node_edges = _save_node(node, codec, found)
@@ -609,6 +743,58 @@ class TreeExecutor(Generic[N]):
             errors=errors,
             events=self.events,
         )
+
+    def validate(self, codec: Codec | None = None) -> None:
+        """
+        Checks, now, that a checkpoint could save the whole run and that
+        every stored forward target works, and reports every problem at
+        once. Visits the same nodes as `snapshot()`, in the same order.
+        Changes nothing, appends no event, never calls the clock or
+        `on_checkpoint`, and works in every status, also during a run.
+
+        For each node it checks: no other node has its uuid; its coroutine
+        and hooks are registered; its kwargs, output and hook kwargs can be
+        encoded with `codec`; for each forward edge, the child has no kwarg
+        of the forward name (unless this node already started once, see
+        `events`) and the child's coroutine accepts it.
+
+        Like `snapshot()`, it calls each lambda in a visited node's kwargs or
+        hook kwargs once per call.
+
+        It checks the tree as it is when called. It cannot see what the run
+        will produce: an output that cannot be encoded, a hook that connects
+        a node whose coroutine is not registered, or a hook that connects
+        with a `Node.AUTO` that does not resolve. Those still fail the run
+        at the checkpoint or at the forward.
+
+        Raises:
+            ValidationError: one or more problems; `problems` lists them all.
+        """
+        problems: list[Exception] = []
+        ran = {event.node for event in self._events if event.type == "node_started"}
+        seen: dict[str, Node] = {}
+        reported: set[int] = set()  # ? REASON: each duplicate node reported once
+        queue: deque[Node] = deque(self._roots)
+        while queue:
+            node = queue.popleft()
+            known = seen.get(node.uuid)
+            if known is not None:
+                if known is not node and id(node) not in reported:
+                    reported.add(id(node))
+                    problems.append(_duplicate_uuid_error(node.uuid))
+                continue
+            seen[node.uuid] = node
+            found: list[Node] = []
+            _check_node(node, codec, found, ran, problems)
+            queue.extend(node.children)
+            queue.extend(found)
+        if problems:
+            lines = "".join(f"\n- {problem}" for problem in problems)
+            raise ValidationError(
+                f"Run {self.name!r} is not valid: {len(problems)} problem(s) "
+                f"found.{lines}",
+                problems=problems,
+            )
 
     @classmethod
     def restore(

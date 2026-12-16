@@ -7,6 +7,7 @@ from .errors import (
     UnserializableNodeError,
     UnserializableValueError,
     UnsupportedSchemaError,
+    ValidationError,
 )
 from .executor import TreeExecutor
 from .registry import HookRegistry, TaskRegistry, hook, task
@@ -42,6 +43,7 @@ __all__ = [
     "UnserializableNodeError",
     "UnserializableValueError",
     "UnsupportedSchemaError",
+    "ValidationError",
     "hook",
     "task",
 ]
