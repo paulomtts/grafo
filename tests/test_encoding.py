@@ -582,3 +582,11 @@ def test_decode_non_json_data_raises_at_its_position(data, path):
     with pytest.raises(UnserializableValueError, match="not JSON") as excinfo:
         decode(data, nodes={})
     assert_error_path(excinfo, path)
+
+
+def test_codec_payload_cycle_raises_instead_of_recursing():
+    payload = []
+    payload.append(payload)
+    with pytest.raises(UnserializableValueError, match="cycle") as excinfo:
+        encode({"when": WHEN}, codec=ReturningCodec(payload))
+    assert_error_path(excinfo, "$['when']")
