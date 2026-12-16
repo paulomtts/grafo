@@ -113,11 +113,14 @@ class Event:
     - seq: position in the log. The first event has 1; each next one adds 1.
     - at: aware UTC time from the executor's clock when the event was appended.
     - type: `"run_started"`, `"node_started"`, `"node_finished"`,
-      `"node_failed"`, `"resumed"` (appended by `TreeExecutor.resume()`),
+      `"node_failed"`, `"pause_requested"` (appended by
+      `TreeExecutor.pause()`), `"paused"` (appended when a pausing run
+      stops), `"resumed"` (appended by `TreeExecutor.resume()`),
       `"completed"`, `"failed"` or `"cancelled"`.
     - node: the node's uuid for node events; None for run events.
     - data: extra fields for the type, or None. `node_finished` has
-      `{"runtime": float}`; `node_failed` has `{"type": str, "message": str}`.
+      `{"runtime": float}`; `node_failed` has `{"type": str, "message": str}`;
+      `pause_requested` has `{"by": "host"}`.
     """
 
     seq: int
