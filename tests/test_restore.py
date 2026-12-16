@@ -29,6 +29,8 @@ from grafo import (
     RunStatus,
     TaskRegistry,
     TreeExecutor,
+    UnregisteredTaskError,
+    UnserializableValueError,
 )
 
 START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -697,3 +699,187 @@ def test_restore_terminal_flag(last_event, terminal):
     restored = TreeExecutor.restore(state)
 
     assert restored._terminal_logged is terminal
+
+
+# --- Failures (unit) ----------------------------------------------------------
+
+
+def missing_task() -> RunState:
+    """Node `a` names the task `missing`."""
+    return RunState(
+        run_id="r1",
+        status=RunStatus.CREATED,
+        saved_at=START,
+        roots=["a"],
+        nodes={"a": saved_node("missing")},
+    )
+
+
+def missing_node_hook() -> RunState:
+    """Node `a` has an `on_after_run` hook named `missing`."""
+    registered_task("t")
+    return RunState(
+        run_id="r1",
+        status=RunStatus.CREATED,
+        saved_at=START,
+        roots=["a"],
+        nodes={"a": saved_node(on_after_run=HookState(hook="missing"))},
+    )
+
+
+def missing_forward_hook() -> RunState:
+    """The edge `a -> b` forwards through a hook named `missing`."""
+    registered_task("t")
+    return RunState(
+        run_id="r1",
+        status=RunStatus.CREATED,
+        saved_at=START,
+        roots=["a"],
+        nodes={"a": saved_node(), "b": saved_node(level=1)},
+        edges=[
+            EdgeState(
+                parent="a",
+                child="b",
+                forward="x",
+                on_before_forward=HookState(hook="missing"),
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("build", "slot"),
+    [
+        (missing_task, "coroutine"),
+        (missing_node_hook, "on_after_run"),
+        (missing_forward_hook, "on_before_forward['b']"),
+    ],
+    ids=["task", "node-hook", "forward-hook"],
+)
+def test_restore_unregistered_names(build, slot):
+    state = build()
+
+    with pytest.raises(UnregisteredTaskError) as info:
+        TreeExecutor.restore(state)
+
+    message = str(info.value)
+    assert message.startswith(f"Cannot restore node 'a', {slot}: ")
+    assert "'missing'" in message
+    cause = info.value.__cause__
+    assert isinstance(cause, UnregisteredTaskError)
+    assert cause is not info.value
+    assert message.endswith(str(cause))
+
+
+class BrokenCodec:
+    """A codec whose `decode` always raises."""
+
+    def encode(self, value: Any) -> Any:
+        return str(value)
+
+    def decode(self, data: Any) -> Any:
+        raise ValueError("bad payload")
+
+
+@pytest.mark.parametrize(
+    ("fields", "codec", "slot", "path"),
+    [
+        ({"kwargs": {"v": {"$codec": "1"}}}, None, "kwargs", "$['v']"),
+        (
+            {"on_after_run": HookState(hook="h", kwargs={"n": {"$node": "ghost"}})},
+            None,
+            "on_after_run.kwargs",
+            "$['n']",
+        ),
+        ({"output": {"$codec": "x"}}, BrokenCodec(), "output", "$"),
+    ],
+    ids=["kwargs-no-codec", "hook-kwargs-unknown-node", "output-codec-raises"],
+)
+def test_restore_decode_errors_name_node_and_slot(fields, codec, slot, path):
+    registered_task("t")
+    registered_hook("h")
+    state = RunState(
+        run_id="r1",
+        status=RunStatus.CREATED,
+        saved_at=START,
+        roots=["a"],
+        nodes={"a": saved_node(**fields)},
+    )
+
+    with pytest.raises(UnserializableValueError) as info:
+        TreeExecutor.restore(state, codec=codec)
+
+    assert info.value.node == "a"
+    assert info.value.slot == slot
+    assert info.value.path == path
+    cause = info.value.__cause__
+    assert isinstance(cause, UnserializableValueError)
+    assert cause.path == path
+    assert str(info.value) == f"Cannot restore node 'a', {slot}: {cause}"
+
+
+@pytest.mark.parametrize(
+    ("roots", "edges", "message"),
+    [
+        (["ghost"], [], "Cannot restore run 'r1': root 'ghost' is not in nodes."),
+        (
+            ["a"],
+            [EdgeState(parent="ghost", child="a")],
+            "Cannot restore run 'r1': edge 0 from 'ghost' is not in nodes.",
+        ),
+        (
+            ["a"],
+            [EdgeState(parent="a", child="ghost")],
+            "Cannot restore run 'r1': edge 0 to 'ghost' is not in nodes.",
+        ),
+    ],
+    ids=["root", "edge-from", "edge-to"],
+)
+def test_restore_structure_errors(roots, edges, message):
+    # `missing` is not registered: the structure check must run first.
+    state = RunState(
+        run_id="r1",
+        status=RunStatus.CREATED,
+        saved_at=START,
+        roots=roots,
+        nodes={"a": saved_node("missing")},
+        edges=edges,
+    )
+
+    with pytest.raises(ValueError) as info:
+        TreeExecutor.restore(state)
+
+    assert str(info.value) == message
+
+
+def test_restore_yielding_output_must_be_a_list():
+    async def gen():
+        yield 1
+
+    TaskRegistry.register("gen", gen)
+
+    def state_with_output(output: Any) -> RunState:
+        return RunState(
+            run_id="r1",
+            status=RunStatus.CREATED,
+            saved_at=START,
+            roots=["y"],
+            nodes={"y": saved_node("gen", output=output)},
+        )
+
+    with pytest.raises(UnserializableValueError) as info:
+        TreeExecutor.restore(state_with_output(5))
+
+    assert str(info.value) == (
+        "Cannot restore node 'y', output: a yielding node's output must be a "
+        "list, got 'int'."
+    )
+    assert info.value.node == "y"
+    assert info.value.slot == "output"
+    assert info.value.path == "$"
+
+    restored = TreeExecutor.restore(state_with_output([]))
+
+    y = restored.roots[0]
+    assert y._aggregated_output == []
+    assert y._output is None

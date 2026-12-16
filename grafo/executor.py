@@ -176,15 +176,34 @@ def _save_error(error: Exception, node: str | None) -> ErrorState:
 def _lookup(
     registry: type[TaskRegistry] | type[HookRegistry], uuid: str, slot: str, name: str
 ) -> Callable[..., Any]:
-    """The function registered as `name`, for slot `slot` of node `uuid`."""
-    return registry.get(name)
+    """
+    The function registered as `name`, for slot `slot` of node `uuid`.
+    Raises UnregisteredTaskError naming the node and the slot.
+    """
+    try:
+        return registry.get(name)
+    except UnregisteredTaskError as exc:
+        raise UnregisteredTaskError(
+            f"Cannot restore node {uuid!r}, {slot}: {exc}"
+        ) from exc
 
 
 def _restore_value(
     uuid: str, slot: str, data: Any, nodes: dict[str, Node], codec: Codec | None
 ) -> Any:
-    """Decodes one saved value of slot `slot` of node `uuid`."""
-    return decode(data, nodes=nodes, codec=codec)
+    """
+    Decodes one saved value of slot `slot` of node `uuid`.
+    Raises UnserializableValueError naming the node and the slot.
+    """
+    try:
+        return decode(data, nodes=nodes, codec=codec)
+    except UnserializableValueError as exc:
+        raise UnserializableValueError(
+            f"Cannot restore node {uuid!r}, {slot}: {exc}",
+            path=exc.path,
+            node=uuid,
+            slot=slot,
+        ) from exc
 
 
 def _restore_hook(
@@ -200,6 +219,25 @@ def _restore_hook(
     callback = _lookup(HookRegistry, uuid, slot, saved.hook)
     kwargs = _restore_value(uuid, f"{slot}.kwargs", saved.kwargs, nodes, codec)
     return (callback, kwargs)
+
+
+def _check_structure(state: RunState) -> None:
+    """
+    Raises ValueError when a root, or an edge's `from` or `to`, is not a key
+    of `state.nodes`. Checks the roots in order, then the edges in order.
+    """
+    for uuid in state.roots:
+        if uuid not in state.nodes:
+            raise ValueError(
+                f"Cannot restore run {state.run_id!r}: root {uuid!r} is not in nodes."
+            )
+    for index, edge in enumerate(state.edges):
+        for end, uuid in (("from", edge.parent), ("to", edge.child)):
+            if uuid not in state.nodes:
+                raise ValueError(
+                    f"Cannot restore run {state.run_id!r}: edge {index} {end} "
+                    f"{uuid!r} is not in nodes."
+                )
 
 
 def _create_node(uuid: str, saved: NodeState) -> Node:
@@ -231,6 +269,14 @@ def _fill_node(
     node.kwargs = _restore_value(uuid, "kwargs", saved.kwargs, nodes, codec)
     output = _restore_value(uuid, "output", saved.output, nodes, codec)
     if inspect.isasyncgenfunction(node.coroutine):
+        if not isinstance(output, list):
+            raise UnserializableValueError(
+                f"Cannot restore node {uuid!r}, output: a yielding node's output "
+                f"must be a list, got {type(output).__name__!r}.",
+                path="$",
+                node=uuid,
+                slot="output",
+            )
         node._aggregated_output = output
         node._output = output[-1] if output else None
     else:
@@ -497,6 +543,7 @@ class TreeExecutor(Generic[N]):
             UnserializableValueError: a value cannot be decoded; `node` and
                 `slot` say where it is.
         """
+        _check_structure(state)
         nodes: dict[str, Node] = {}
         for uuid, saved in state.nodes.items():
             nodes[uuid] = _create_node(uuid, saved)
