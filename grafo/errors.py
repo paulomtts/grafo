@@ -38,3 +38,15 @@ class UnregisteredTaskError(Exception):
     """
     Exception raised when a task or hook name (or function) is not found in its registry.
     """
+
+
+class UnserializableValueError(Exception):
+    """
+    Exception raised when a value cannot be encoded to JSON-safe data, or data cannot be decoded back.
+
+    `path` names where the value sits inside the top-level value, for example `$['kwargs']['router_node'][1]`.
+    """
+
+    def __init__(self, message: str, *, path: str) -> None:
+        super().__init__(message)
+        self.path = path
