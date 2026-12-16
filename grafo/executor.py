@@ -129,8 +129,24 @@ class TreeExecutor(Generic[N]):
         return result.astimezone(timezone.utc)
 
     def __stamp(self) -> datetime:
-        """Reads the clock once for one event."""
-        return self._now()
+        """
+        Reads the clock once for one event. If the clock fails and the log
+        already has an event, the error is recorded and the tree stops like a
+        node failure, and the previous event's time is used. With an empty log
+        there is no previous time, so the error propagates.
+        """
+        try:
+            return self._now()
+        except Exception as e:
+            if not self._events:
+                raise
+            # ? REASON: a worker killed here would never consume its stop
+            # sentinel and queue.join() would wait forever. Record the error and
+            # stop the tree like a node failure instead.
+            self._errors.append(e)
+            logger.error(f"Clock failed: {e}", exc_info=True)
+            self._stop.set()
+            return self._events[-1].at
 
     def __append(
         self,
@@ -299,13 +315,12 @@ class TreeExecutor(Generic[N]):
             self._queue.put_nowait(None)
         self._stop_sentinels = max(self._stop_sentinels, len(self._workers))
 
-    def __mark_running(self):
+    def __mark_running(self, at: datetime | None):
         """
-        CREATED -> RUNNING, and appends `run_started`. A run stopped before it
-        started stays CANCELLED and appends nothing.
+        CREATED -> RUNNING, and appends `run_started` stamped `at`. A run
+        stopped before it started stays CANCELLED and appends nothing.
         """
         if self._status is RunStatus.CREATED:
-            at = self.__stamp()
             self._status = RunStatus.RUNNING
             self.__append(at, "run_started")
 
@@ -347,14 +362,19 @@ class TreeExecutor(Generic[N]):
         levels = []
         for root in self._roots:
             levels.append(root.metadata.level)
-            self.__enqueue(root)
         base_level = min(levels)
+
+        # ? REASON: read the clock before any root is queued or any worker
+        # exists, so a failing clock leaves the executor untouched.
+        started_at = self.__stamp() if self._status is RunStatus.CREATED else None
+        for root in self._roots:
+            self.__enqueue(root)
 
         await self.__set_initial_workers()
 
         if len(self._workers) == 0:
             raise ValueError("No workers were created.")
-        self.__mark_running()
+        self.__mark_running(started_at)
 
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90mRunning {f'{self._uuid}' if self._uuid else ''} with {len(self._roots)} root node(s)...\033[0m"
@@ -382,14 +402,19 @@ class TreeExecutor(Generic[N]):
         levels = []
         for root in self._roots:
             levels.append(root.metadata.level)
-            self.__enqueue(root)
         base_level = min(levels)
+
+        # ? REASON: read the clock before any root is queued or any worker
+        # exists, so a failing clock leaves the executor untouched.
+        started_at = self.__stamp() if self._status is RunStatus.CREATED else None
+        for root in self._roots:
+            self.__enqueue(root)
 
         await self.__set_initial_workers()
 
         if len(self._workers) == 0:
             raise ValueError("No workers were created.")
-        self.__mark_running()
+        self.__mark_running(started_at)
 
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90mRunning {f'{self._uuid}' if self._uuid else ''} with {len(self._roots)} root node(s)...\033[0m"

@@ -184,6 +184,7 @@ Rules:
 - For each node run, `node_started` comes before its `node_finished` or `node_failed`. A child's `node_started` comes after its parent's `node_finished`. Nodes that run at the same time can interleave in any order.
 - A `yielding()` consumer that stops iterating early gets no terminal event, as for `status`.
 - `at` is never sorted or adjusted: a clock that goes backwards gives decreasing `at` values, and `seq` still increases.
+- A clock that raises (or returns a naive or non-`datetime` value) when the run starts: the error propagates out of `run()` (or the first iteration of `yielding()`) and nothing changes: `status` stays `CREATED`, `events` stays empty, no node runs. Later in the run: the error is added to `executor.errors`, the tree stops as for a node failure, the event is still appended with the previous event's `at`, and the run ends `failed`.
 
 **Example:**
 ```python

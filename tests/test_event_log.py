@@ -28,6 +28,22 @@ class TickClock:
         return value
 
 
+class FailingClock:
+    """Like TickClock, but raises RuntimeError("clock") on the call numbers in
+    `fail_on` (1-based), or on every call with `always=True`."""
+
+    def __init__(self, fail_on: tuple[int, ...] = (), always: bool = False) -> None:
+        self.calls = 0
+        self.fail_on = fail_on
+        self.always = always
+
+    def __call__(self) -> datetime:
+        self.calls += 1
+        if self.always or self.calls in self.fail_on:
+            raise RuntimeError("clock")
+        return START + timedelta(seconds=self.calls - 1)
+
+
 def make(
     name: str,
     ran: list[str],
@@ -57,6 +73,15 @@ async def drive(executor: TreeExecutor, mode: str) -> list:
         return [item async for item in executor.yielding()]
 
     return await asyncio.wait_for(collect(), timeout=3.0)
+
+
+def live_workers() -> list[asyncio.Task]:
+    """Worker tasks that have not exited yet, tracked or popped."""
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if "__worker" in task.get_coro().__qualname__ and not task.done()
+    ]
 
 
 def kinds(executor: TreeExecutor) -> list[tuple[str, str | None]]:
@@ -525,3 +550,88 @@ async def test_events_read_inside_a_running_node():
     ]
     assert kinds(executor)[-1] == ("completed", None)
     assert len(executor.events) == 6
+
+
+# --- A bad clock during a run (integration) ----------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", MODES)
+async def test_clock_failure_at_start(mode):
+    ran: list[str] = []
+    root = make("root", ran)
+    executor = TreeExecutor(roots=[root], clock=FailingClock(always=True))
+
+    with pytest.raises(RuntimeError, match="clock"):
+        await drive(executor, mode)
+    await asyncio.sleep(0)
+
+    assert executor.status is RunStatus.CREATED
+    assert executor.events == []
+    assert executor.errors == []
+    assert root.status.value == "pending"
+    assert root.runs == 0
+    assert ran == []
+    assert live_workers() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", MODES)
+async def test_clock_failure_mid_run_does_not_hang(mode):
+    ran: list[str] = []
+    root, a = make("root", ran), make("a", ran)
+    await root.connect(a)
+    executor = TreeExecutor(roots=[root], clock=FailingClock(fail_on=(3,)))
+
+    await drive(executor, mode)
+
+    events = executor.events
+    assert len(executor.errors) == 1
+    assert isinstance(executor.errors[0], RuntimeError)
+    assert executor.status is RunStatus.FAILED
+    assert kinds(executor) == [
+        ("run_started", None),
+        ("node_started", "root"),
+        ("node_finished", "root"),
+        ("failed", None),
+    ]
+    assert events[2].at == events[1].at
+    assert [e.seq for e in events] == [1, 2, 3, 4]
+    assert root.status.value == "done"
+    assert ran == ["root"]
+
+
+@pytest.mark.asyncio
+async def test_clock_failure_at_terminal_event():
+    root = make("root", [])
+    executor = TreeExecutor(roots=[root], clock=FailingClock(fail_on=(4,)))
+
+    await drive(executor, "run")
+
+    events = executor.events
+    assert executor.status is RunStatus.FAILED
+    assert len(executor.errors) == 1
+    assert [e.type for e in events] == [
+        "run_started",
+        "node_started",
+        "node_finished",
+        "failed",
+    ]
+    assert events[-1].at == events[-2].at
+    assert root.status.value == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", MODES)
+async def test_clock_failure_at_terminal_event_after_pre_run_stop(mode):
+    executor = TreeExecutor(roots=[make("root", [])], clock=FailingClock(always=True))
+    await executor.stop_tree()
+
+    with pytest.raises(RuntimeError, match="clock"):
+        await drive(executor, mode)
+    await asyncio.sleep(0)
+
+    assert executor.events == []
+    assert executor.errors == []
+    assert executor.status is RunStatus.CANCELLED
+    assert live_workers() == []
