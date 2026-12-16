@@ -26,6 +26,8 @@ from grafo.errors import (
     SafeExecutionError,
 )
 
+from .state import NodeStatus
+
 
 def safe_execution(func: Callable[..., Any]) -> Callable[..., Any]:
     """
@@ -91,6 +93,8 @@ class Node(Generic[N]):
         self.kwargs: dict[str, Any] = kwargs or {}
         self.metadata: Metadata = Metadata(runtime=0, level=0)
         self.children: list[Node] = []
+        self.status: NodeStatus = NodeStatus.PENDING
+        self.runs: int = 0
 
         # * Output
         self._output: N | None = None
@@ -126,7 +130,7 @@ class Node(Generic[N]):
     def __setattr__(self, name: str, value: Any) -> None:
         # ? REASON: check if _is_running exists to avoid interfering during __init__
         if (
-            name not in ["_level", "_is_running", "_output"]
+            name not in ["_level", "_is_running", "_output", "status", "runs"]
             and hasattr(self, "_is_running")
             and self._is_running
         ):
