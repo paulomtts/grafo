@@ -399,7 +399,8 @@ class TreeExecutor(Generic[N]):
         on_checkpoint: Optional; an async callable that takes a `RunState`.
             It is awaited with a new `snapshot()` after every `node_finished`
             and `node_failed` event and once when the run ends; two calls
-            never overlap, and a slow save slows the tree.
+            never overlap, and a slow save slows the tree. An exception from
+            it is recorded in `errors` and fails the run like a node error.
     """
 
     def __init__(
@@ -863,22 +864,41 @@ class TreeExecutor(Generic[N]):
         """
         Awaits `on_checkpoint` once with a new `snapshot()`, taken inside
         `_checkpoint_lock` so calls never overlap and each call sees every
-        event the previous one saw. Does nothing without a hook. Returns
-        True.
+        event the previous one saw. Does nothing without a hook.
+
+        Any Exception (from the hook, from `snapshot()`, or because the hook
+        returned something not awaitable) is recorded in `errors` with no
+        node, logged, and stops the tree like a node error. Returns False
+        when the call failed, True otherwise.
         """
         if self._on_checkpoint is None:
             return True
         async with self._checkpoint_lock:
-            await self._on_checkpoint(self.snapshot())
+            try:
+                await self._on_checkpoint(self.snapshot())
+            except Exception as e:  # noqa: BLE001 - a failing save stops the tree like a node error
+                self._errors.append(e)
+                logger.error(f"Checkpoint failed: {e}", exc_info=True)
+                self._stop.set()
+                return False
         return True
 
     async def __end_run(self) -> None:
         """
         Ends a run: `__mark_ended()`, then, when it appended the terminal
-        event, the terminal `on_checkpoint` call.
+        event, the terminal `on_checkpoint` call. If that call fails, a
+        COMPLETED or CANCELLED run becomes FAILED with one more `failed`
+        event (the hook already saw the first terminal event); the hook is
+        not called again.
         """
-        if self.__mark_ended():
-            await self.__checkpoint()
+        if not self.__mark_ended():
+            return
+        if await self.__checkpoint():
+            return
+        if self._status in (RunStatus.COMPLETED, RunStatus.CANCELLED):
+            at = self.__stamp()
+            self._status = RunStatus.FAILED
+            self.__append(at, RunStatus.FAILED.value)
 
     async def stop_tree(self) -> None:
         """

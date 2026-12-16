@@ -24,6 +24,7 @@ from grafo import (
     RunStatus,
     TaskRegistry,
     TreeExecutor,
+    UnserializableNodeError,
 )
 
 START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -510,3 +511,232 @@ async def test_hook_may_change_its_state():
     saved = executor.snapshot()
     assert set(saved.nodes) == {"a", "b"}
     assert saved.roots == ["a"]
+
+
+# --- a failing hook (integration) -----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_failing_hook_fails_the_run():
+    a, b = await chain("a", "b")
+    recorder = Recorder(fail=lambda state, number: number == 1)
+    executor = TreeExecutor(
+        uuid="run-7", roots=[a], clock=TickClock(), on_checkpoint=recorder
+    )
+
+    await run(executor)
+
+    assert executor.status is RunStatus.FAILED
+    assert len(executor.errors) == 1
+    assert executor.errors[0] is recorder.raised[0]
+    assert (a.status, a.runs) == (NodeStatus.DONE, 1)
+    assert (b.status, b.runs) == (NodeStatus.PENDING, 0)
+    assert [e.type for e in executor.events] == [
+        "run_started",
+        "node_started",
+        "node_finished",
+        "failed",
+    ]
+    assert executor.snapshot().errors[0].node is None
+    assert len(recorder.calls) == 2
+    assert recorder.states[-1].status is RunStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_failing_hook_stops_other_branches():
+    counts: dict[str, int] = {}
+    r = Node(registered_task("r"), uuid="r", timeout=5)
+    slow = Node(counting_task("slow", counts, delay=0.1), uuid="slow", timeout=5)
+    fast = Node(registered_task("fast"), uuid="fast", timeout=5)
+    late = Node(registered_task("late"), uuid="late", timeout=5)
+    await r.connect(slow)
+    await r.connect(fast)
+    await fast.connect(late)
+    recorder = Recorder(
+        fail=lambda state, number: last(state) == ("node_finished", "fast")
+    )
+    executor = TreeExecutor(
+        uuid="run-8", roots=[r], clock=TickClock(), on_checkpoint=recorder
+    )
+
+    await run(executor)
+
+    assert executor.status is RunStatus.FAILED
+    assert (slow.status, slow.runs) == (NodeStatus.DONE, 1)
+    assert late.runs == 0
+    assert len(recorder.raised) == 1
+    assert executor.errors == recorder.raised
+    assert [last(s) for s in recorder.states] == [
+        ("node_finished", "r"),
+        ("node_finished", "fast"),
+        ("node_finished", "slow"),
+        ("failed", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hook_that_always_fails():
+    r = Node(registered_task("r"), uuid="r", timeout=5)
+    a = Node(registered_task("a"), uuid="a", timeout=5)
+    b = Node(registered_task("b"), uuid="b", timeout=5)
+    await r.connect(a)
+    await r.connect(b)
+    recorder = Recorder(fail=lambda state, number: True)
+    executor = TreeExecutor(
+        uuid="run-9", roots=[r], clock=TickClock(), on_checkpoint=recorder
+    )
+
+    await run(executor)
+
+    assert executor.status is RunStatus.FAILED
+    assert len(recorder.calls) == 2  # after `r`, and the terminal call
+    assert executor.errors == recorder.raised
+    assert [e.type for e in executor.events].count("failed") == 1
+    assert [a.runs, b.runs] == [0, 0]
+
+
+@pytest.mark.asyncio
+async def test_failing_terminal_call_turns_completed_into_failed():
+    a, _ = await chain("a", "b")
+    failing = {"on": True}
+    recorder = Recorder(
+        fail=lambda state, number: failing["on"] and state.status is RunStatus.COMPLETED
+    )
+    executor = TreeExecutor(
+        uuid="run-10", roots=[a], clock=TickClock(), on_checkpoint=recorder
+    )
+
+    await run(executor)
+
+    assert executor.status is RunStatus.FAILED
+    assert [e.type for e in executor.events][-2:] == ["completed", "failed"]
+    assert len(recorder.raised) == 1
+    assert executor.errors == recorder.raised
+    assert len(recorder.calls) == 2 + 1
+    assert last(recorder.states[-1]) == ("completed", None)
+    assert executor.snapshot().summary()["status"] == "failed"
+    assert_gapless(executor)
+    failed_seq = executor.events[-1].seq
+
+    failing["on"] = False
+    out = await resume(executor)
+
+    assert out == []
+    assert executor.status is RunStatus.COMPLETED
+    assert [e.type for e in executor.events if e.seq > failed_seq] == [
+        "resumed",
+        "completed",
+    ]
+    assert len(recorder.calls) == 4
+    assert recorder.states[-1].status is RunStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_failing_terminal_call_after_stop():
+    async def stopped_run(name: str, recorder: Recorder) -> TreeExecutor:
+        holder: dict[str, TreeExecutor] = {}
+
+        async def stopper() -> str:
+            await holder["executor"].stop_tree()
+            return name
+
+        TaskRegistry.register(name, stopper)
+        a = Node(stopper, uuid="a", timeout=5)
+        b = Node(registered_task(f"{name}-b"), uuid="b", timeout=5)
+        await a.connect(b)
+        executor = TreeExecutor(
+            uuid=name, roots=[a], clock=TickClock(), on_checkpoint=recorder
+        )
+        holder["executor"] = executor
+        await run(executor)
+        assert b.runs == 0
+        return executor
+
+    # Not on state.status: stop_tree() sets CANCELLED at once, so the call
+    # after `node_finished a` already has status `cancelled`.
+    failing = Recorder(fail=lambda state, number: last(state)[0] == "cancelled")
+    executor = await stopped_run("run-11a", failing)
+
+    assert executor.status is RunStatus.FAILED
+    assert [e.type for e in executor.events][-2:] == ["cancelled", "failed"]
+    assert executor.errors == failing.raised
+    assert len(failing.raised) == 1
+    assert len(failing.calls) == 2
+
+    quiet = Recorder()
+    executor = await stopped_run("run-11b", quiet)
+
+    assert executor.status is RunStatus.CANCELLED
+    assert [s.status for s in quiet.states] == [
+        RunStatus.CANCELLED,
+        RunStatus.CANCELLED,
+    ]
+    assert last(quiet.states[0]) == ("node_finished", "a")
+    assert last(quiet.states[1]) == ("cancelled", None)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_failure_inside_checkpoint_fails_the_run():
+    async def unregistered() -> str:
+        return "x"
+
+    a = Node(unregistered, uuid="a", timeout=5)
+    recorder = Recorder()
+    executor = TreeExecutor(
+        uuid="run-12", roots=[a], clock=TickClock(), on_checkpoint=recorder
+    )
+
+    await run(executor)
+
+    assert executor.status is RunStatus.FAILED
+    assert recorder.calls == []  # snapshot() fails before the hook is called
+    # One error from the call after `node_finished a`, one from the terminal call.
+    assert len(executor.errors) == 2
+    assert all(isinstance(e, UnserializableNodeError) for e in executor.errors)
+    assert [e.type for e in executor.events] == [
+        "run_started",
+        "node_started",
+        "node_finished",
+        "failed",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_non_awaitable_hook_fails_the_run():
+    a = Node(registered_task("a"), uuid="a", timeout=5)
+    executor = TreeExecutor(
+        uuid="run-13",
+        roots=[a],
+        clock=TickClock(),
+        on_checkpoint=lambda state: None,
+    )
+
+    await run(executor)
+
+    assert executor.status is RunStatus.FAILED
+    assert a.status is NodeStatus.DONE
+    assert len(executor.errors) == 2
+    assert all(isinstance(e, TypeError) for e in executor.errors)
+
+
+@pytest.mark.asyncio
+async def test_resume_after_failing_hook_runs_the_unqueued_child():
+    a, b = await chain("a", "b")
+    recorder = Recorder(fail=lambda state, number: number == 1)
+    executor = TreeExecutor(
+        uuid="run-requeue", roots=[a], clock=TickClock(), on_checkpoint=recorder
+    )
+    await run(executor)
+    assert executor.status is RunStatus.FAILED
+    assert b.runs == 0
+
+    out = await resume(executor)
+
+    assert out == [b]
+    assert executor.status is RunStatus.COMPLETED
+    assert [a.runs, b.runs] == [1, 1]
+    assert [last(s) for s in recorder.states[-2:]] == [
+        ("node_finished", "b"),
+        ("completed", None),
+    ]
+    assert_gapless(executor)
