@@ -897,3 +897,41 @@ async def test_resume_running_state_only_once():
     with pytest.raises(RunStatusError) as info:
         await executor.resume()
     assert info.value.status is RunStatus.COMPLETED
+
+
+def test_resume_in_a_new_event_loop_after_overlapping_calls():
+    """Calls that waited for each other in the first loop's run must not
+    leave the checkpoint lock bound to that loop: `resume()` in a new loop,
+    where calls overlap again, completes instead of hanging."""
+    failing = {"on": True}
+
+    async def flaky() -> str:
+        await asyncio.sleep(0.01)  # so that every child starts before one fails
+        if failing["on"]:
+            raise ValueError("boom")
+        return "flaky"
+
+    TaskRegistry.register("flaky", flaky)
+
+    async def build() -> Node:
+        root = Node(registered_task("root"), uuid="root", timeout=5)
+        for i in range(4):
+            await root.connect(Node(flaky, uuid=f"k{i}", timeout=5))
+        return root
+
+    root = asyncio.run(build())
+    recorder = Recorder(delay=0.02)  # so that the calls wait for each other
+    executor = TreeExecutor(
+        uuid="run-loops", roots=[root], clock=TickClock(), on_checkpoint=recorder
+    )
+    asyncio.run(run(executor))
+    assert executor.status is RunStatus.FAILED
+    assert len(executor.errors) == 4
+
+    failing["on"] = False
+    asyncio.run(resume(executor))
+
+    assert executor.status is RunStatus.COMPLETED
+    assert [child.runs for child in root.children] == [2, 2, 2, 2]
+    assert recorder.max_active == 1
+    assert last(recorder.states[-1]) == ("completed", None)

@@ -1004,6 +1004,9 @@ class TreeExecutor(Generic[N]):
         self._busy = 0
         self._enqueued_nodes = set()
         self._queue = asyncio.Queue()
+        # ? REASON: a lock that made a call wait is bound to that event loop;
+        # resume() may run in a new one (a new asyncio.run()).
+        self._checkpoint_lock = asyncio.Lock()
         self._errors_at_resume = len(self._errors)
         self._output = []
 
