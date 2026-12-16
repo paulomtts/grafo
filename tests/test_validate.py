@@ -473,6 +473,21 @@ def test_lambda_that_returns_a_node_visits_it_once_per_call():
     assert calls == [1]
 
 
+def test_node_met_before_a_failing_path_is_still_visited():
+    c = Node(unregistered, uuid="c", timeout=5)
+    a = Node(
+        registered_task("a"),
+        uuid="a",
+        timeout=5,
+        kwargs={"first": c, "second": object()},
+    )
+    executor = TreeExecutor(uuid="run-x", roots=[a])
+
+    problems = problems_of(executor)
+
+    assert where(problems) == [("a", "kwargs"), ("c", "coroutine")]
+
+
 @pytest.mark.asyncio
 async def test_cycle_is_visited_once():
     a = Node(unregistered, uuid="a", timeout=5)
