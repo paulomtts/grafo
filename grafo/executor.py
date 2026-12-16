@@ -128,9 +128,16 @@ class TreeExecutor(Generic[N]):
         """
         while True:
             node: Node = await self._queue.get()
-            if node is None or self._stop.is_set():
+            if node is None:
                 self._queue.task_done()
                 break
+            if self._stop.is_set():
+                # ? REASON: stop means "run no more nodes", not "exit". Keep
+                # draining so queue.join() returns; workers exit only on the
+                # None sentinels, which keeps every sentinel consumed.
+                self._queue.task_done()
+                self._enqueued_nodes.discard(node)
+                continue
 
             self._busy += 1
             try:
@@ -147,6 +154,8 @@ class TreeExecutor(Generic[N]):
 
                 # Enqueue children only when all of each child's parents have completed
                 for child in node.children:
+                    if self._stop.is_set():
+                        break
                     if child not in self._enqueued_nodes and all(
                         e.is_set() for e in child._parent_events
                     ):
