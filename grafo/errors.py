@@ -32,3 +32,9 @@ class MismatchChunkType(Exception):
     """
     Exception raised when a node's yield is a chunk of a different type than the node's output type.
     """
+
+
+class UnregisteredTaskError(Exception):
+    """
+    Exception raised when a task or hook name (or function) is not found in its registry.
+    """
