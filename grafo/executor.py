@@ -46,6 +46,10 @@ class TreeExecutor(Generic[N]):
         self._enqueued_nodes = set()  # ? REASON: avoid duplicate nodes being enqueued
         self._lock = asyncio.Lock()
         self._stop: asyncio.Event = asyncio.Event()
+        # ? REASON: stop sentinels already queued. Once any are queued the pool
+        # must not resize: its own pops and sentinels would mix with them and
+        # leave some unconsumed, so queue.join() would never return.
+        self._stop_sentinels = 0
 
     def __repr__(self):
         expression = (
@@ -102,6 +106,8 @@ class TreeExecutor(Generic[N]):
         Adjusts the number of workers based on the queue size and current worker count.
         """
         async with self._lock:
+            if self._stop_sentinels:
+                return
             if self._queue.qsize() > len(self._workers):
                 workers_to_add = len(node.children)
                 for _ in range(workers_to_add):
@@ -196,8 +202,12 @@ class TreeExecutor(Generic[N]):
         Gracefully stops all workers.
         """
         self._stop.set()
-        for _ in range(len(self._workers)):
+        # ? REASON: each worker takes exactly one sentinel. Workers that already
+        # got theirs get no second one: an unconsumed sentinel would keep
+        # queue.join() waiting forever.
+        for _ in range(len(self._workers) - self._stop_sentinels):
             self._queue.put_nowait(None)
+        self._stop_sentinels = max(self._stop_sentinels, len(self._workers))
 
     async def run(self) -> list[Node[N] | Chunk[N]]:
         """C = TypeVar("C")
