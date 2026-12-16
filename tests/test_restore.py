@@ -432,10 +432,13 @@ def test_restore_fires_no_hook_and_reads_no_clock():
     calls: dict[str, int] = {}
 
     def counting(name: str) -> Callable[..., Any]:
+        """Counts at call time, so a call whose coroutine is never awaited
+        is counted too."""
         calls[name] = 0
 
-        async def callback(*args: Any, **kwargs: Any) -> None:
+        def callback(*args: Any, **kwargs: Any) -> Any:
             calls[name] += 1
+            return asyncio.sleep(0)
 
         return callback
 
