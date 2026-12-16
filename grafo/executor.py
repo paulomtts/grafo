@@ -17,6 +17,7 @@ from grafo._internal.encoding import Codec, decode, encode
 from .components import Chunk, Node
 from .errors import (
     RestoredError,
+    RunStatusError,
     UnregisteredTaskError,
     UnserializableNodeError,
     UnserializableValueError,
@@ -358,6 +359,18 @@ def _ready_nodes(roots: list[Node], events: list[Event]) -> list[Node]:
     return ready
 
 
+def _clear_forwarded(node: Node) -> None:
+    """
+    Removes from each child's kwargs the value `node` forwarded into it on an
+    earlier run, so `node` can run again without ForwardingOverrideError.
+    Other kwargs are kept.
+    """
+    for child in node.children:
+        target = node._forward_map.get(child.uuid)
+        if target is not None:
+            child.kwargs.pop(target[0], None)
+
+
 class TreeExecutor(Generic[N]):
     """
     Processes a tree of nodes concurrently. Rules:
@@ -406,7 +419,10 @@ class TreeExecutor(Generic[N]):
         self._stop_sentinels = 0
         self._status: RunStatus = RunStatus.CREATED
         self._events: list[Event] = []
-        self._terminal_logged = False  # ? REASON: one terminal event per executor
+        self._terminal_logged = False  # ? REASON: one terminal event per run end
+        # ? REASON: len(errors) when the latest resume() started. Errors before
+        # it are history, so only errors past this mark make a run FAILED.
+        self._errors_at_resume = 0
 
     def __repr__(self):
         expression = (
@@ -800,7 +816,7 @@ class TreeExecutor(Generic[N]):
         if self._status not in (RunStatus.RUNNING, RunStatus.CANCELLED):
             return
         at = self.__stamp()  # ? REASON: before the decision, so a clock error FAILs
-        if self._errors:
+        if len(self._errors) > self._errors_at_resume:
             self._status = RunStatus.FAILED
         elif self._status is RunStatus.RUNNING:
             self._status = RunStatus.COMPLETED
@@ -855,6 +871,67 @@ class TreeExecutor(Generic[N]):
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90m{self._uuid} complete in {end_time - start_time:.2f} seconds.\033[0m"
         )
+        return self._output
+
+    async def resume(self) -> list[Node[N] | Chunk[N]]:
+        """
+        Runs a FAILED or PAUSED run again from where it stopped, on this
+        executor or on one built by `restore()`, and returns a new list with
+        the results produced during this call only (`[]` when no node is
+        ready).
+
+        The nodes to run are worked out from the graph and the event log:
+        failed nodes, nodes whose last run started and did not finish, roots
+        that never ran, and nodes whose parents all finished after the node
+        last started (this also runs a finished node in a cycle again). Before
+        a node that ran before is queued, the values it forwarded into its
+        children are removed so it can forward again. Appends one `resumed`
+        event, then runs like `run()`. The run ends FAILED only when an error
+        is recorded during this call; earlier errors stay in `errors`.
+
+        Raises:
+            RunStatusError: the status is not FAILED or PAUSED. Nothing changes.
+            TypeError: the clock did not return a `datetime.datetime`.
+            ValueError: the clock returned a naive datetime.
+            Any error the clock raises. On a clock error nothing changes.
+        """
+        status = self._status
+        if status not in (RunStatus.FAILED, RunStatus.PAUSED):
+            raise RunStatusError(
+                f"Cannot resume run {self.name!r}: its status is {status.value!r}; "
+                f"only 'failed' and 'paused' runs can be resumed.",
+                status=status,
+            )
+        # ? REASON: read the clock before anything changes, so a failing clock
+        # leaves the executor untouched.
+        resumed_at = self._now()
+        ready = _ready_nodes(self._roots, self._events)
+        ran_before = {e.node for e in self._events if e.type == "node_started"}
+
+        self._stop.clear()
+        self._stop_sentinels = 0
+        self._terminal_logged = False
+        self._workers = []
+        self._busy = 0
+        self._enqueued_nodes = set()
+        self._queue = asyncio.Queue()
+        self._errors_at_resume = len(self._errors)
+        self._output = []
+
+        self._status = RunStatus.RUNNING
+        self.__append(resumed_at, "resumed")
+        for node in ready:
+            if node.uuid in ran_before:
+                _clear_forwarded(node)
+        for node in ready:
+            self.__enqueue(node)
+        self._workers = [asyncio.create_task(self.__worker()) for _ in ready]
+        logger.info(f"Resuming {self._uuid} with {len(ready)} ready node(s)...")
+
+        await self._queue.join()
+        await self.__shutdown()
+        await asyncio.gather(*self._workers, return_exceptions=True)
+        self.__mark_ended()
         return self._output
 
     async def yielding(
