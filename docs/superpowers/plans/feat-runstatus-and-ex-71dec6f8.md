@@ -914,6 +914,7 @@ Replace:
 
 with:
 
+<!-- fmt:off -->
 ```python
     @property
     def errors(self) -> list[Exception]:
@@ -924,6 +925,7 @@ with:
         """Where the run is. Read-only; reading it never changes state."""
         return self._status
 ```
+<!-- fmt:on -->
 
 - [ ] **Step 6: Split `stop_tree()` into the internal shutdown and the public stop**
 
@@ -945,6 +947,7 @@ Replace the whole `stop_tree` method (as left by Task 2):
 
 with:
 
+<!-- fmt:off -->
 ```python
     async def __shutdown(self):
         """
@@ -988,6 +991,7 @@ with:
         if self._status in (RunStatus.CREATED, RunStatus.RUNNING):
             self._status = RunStatus.CANCELLED
 ```
+<!-- fmt:on -->
 
 - [ ] **Step 7: Set RUNNING and the terminal status in `run()`**
 
