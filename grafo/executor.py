@@ -3,6 +3,7 @@ import asyncio.log
 import inspect
 import time
 from collections.abc import AsyncGenerator, Callable
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Generic, TypeVar
 from uuid import uuid4
@@ -10,7 +11,7 @@ from uuid import uuid4
 from grafo._internal import logger
 
 from .components import Chunk, Node
-from .state import NodeStatus, RunStatus
+from .state import Event, NodeStatus, RunStatus
 
 N = TypeVar("N")
 
@@ -59,6 +60,7 @@ class TreeExecutor(Generic[N]):
         # leave some unconsumed, so queue.join() would never return.
         self._stop_sentinels = 0
         self._status: RunStatus = RunStatus.CREATED
+        self._events: list[Event] = []
 
     def __repr__(self):
         expression = (
@@ -90,6 +92,18 @@ class TreeExecutor(Generic[N]):
     def status(self) -> RunStatus:
         """Where the run is. Read-only; reading it never changes state."""
         return self._status
+
+    @property
+    def events(self) -> list[Event]:
+        """
+        The run's event log, oldest first. Read-only; each read returns a new
+        list and new `data` dicts, so changing them does not change the log.
+        Reading it never changes state and never calls the clock.
+        """
+        return [
+            event if event.data is None else replace(event, data=dict(event.data))
+            for event in self._events
+        ]
 
     def _now(self) -> datetime:
         """

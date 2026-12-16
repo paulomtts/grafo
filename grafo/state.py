@@ -1,9 +1,10 @@
-"""Run-level and node-level state types for grafo.
+"""Run-level and node-level state types for grafo, and the `Event` entries
+of a `TreeExecutor`'s event log."""
 
-A sibling card adds `Event` to this module.
-"""
-
+from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
+from typing import Any
 
 
 class RunStatus(str, Enum):
@@ -47,3 +48,24 @@ class NodeStatus(str, Enum):
     RUNNING = "running"
     DONE = "done"
     FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class Event:
+    """
+    One entry of a `TreeExecutor`'s append-only event log (`executor.events`).
+
+    - seq: position in the log. The first event has 1; each next one adds 1.
+    - at: aware UTC time from the executor's clock when the event was appended.
+    - type: `"run_started"`, `"node_started"`, `"node_finished"`,
+      `"node_failed"`, `"completed"`, `"failed"` or `"cancelled"`.
+    - node: the node's uuid for node events; None for run events.
+    - data: extra fields for the type, or None. `node_finished` has
+      `{"runtime": float}`; `node_failed` has `{"type": str, "message": str}`.
+    """
+
+    seq: int
+    at: datetime
+    type: str
+    node: str | None = None
+    data: dict[str, Any] | None = None
