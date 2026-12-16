@@ -802,3 +802,50 @@ async def test_snapshot_yielded_chunks_need_a_codec():
     assert info.value.node == "y"
     assert info.value.slot == "output"
     assert info.value.path == "$[0]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("clock", "error_type"),
+    [
+        (FailingClock(always=True), RuntimeError),
+        (lambda: datetime(2026, 1, 2), ValueError),
+        (lambda: "now", TypeError),
+    ],
+    ids=["raises", "naive", "not-a-datetime"],
+)
+async def test_snapshot_clock_error_propagates_and_records_nothing(clock, error_type):
+    a = Node(registered_task("a_task"), uuid="a", timeout=5)
+    executor = TreeExecutor(roots=[a], clock=clock)
+
+    with pytest.raises(error_type):
+        executor.snapshot()
+
+    assert executor.errors == []
+    assert executor.events == []
+    assert executor.status is RunStatus.CREATED
+    assert a.status is NodeStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_snapshot_clock_error_after_run_records_nothing():
+    tick = TickClock()
+    broken = {"now": False}
+
+    def clock() -> datetime:
+        if broken["now"]:
+            raise RuntimeError("clock")
+        return tick()
+
+    a = Node(registered_task("a_task"), uuid="a", timeout=5)
+    executor = TreeExecutor(roots=[a], clock=clock)
+    await drive(executor)
+    events = executor.events
+    broken["now"] = True
+
+    with pytest.raises(RuntimeError, match="clock"):
+        executor.snapshot()
+
+    assert executor.errors == []
+    assert executor.events == events
+    assert executor.status is RunStatus.COMPLETED
