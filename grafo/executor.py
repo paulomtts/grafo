@@ -15,6 +15,7 @@ from grafo._internal.encoding import Codec, encode
 
 from .components import Chunk, Node
 from .errors import (
+    RestoredError,
     UnregisteredTaskError,
     UnserializableNodeError,
     UnserializableValueError,
@@ -146,6 +147,28 @@ def _save_node(
         **hooks,
     )
     return state, edges
+
+
+def _save_error(error: Exception, node: str | None) -> ErrorState:
+    """
+    Saves one recorded error. A `RestoredError` keeps the type name and the
+    traceback text it was restored with.
+    """
+    if isinstance(error, RestoredError):
+        return ErrorState(
+            node=node,
+            type=error.error_type,
+            message=str(error),
+            traceback=error.traceback,
+        )
+    return ErrorState(
+        node=node,
+        type=type(error).__name__,
+        message=str(error),
+        traceback="".join(
+            traceback.format_exception(type(error), error, error.__traceback__)
+        ),
+    )
 
 
 class TreeExecutor(Generic[N]):
@@ -348,17 +371,7 @@ class TreeExecutor(Generic[N]):
             edges.extend(node_edges)
             queue.extend(node.children)
             queue.extend(found)
-        errors = [
-            ErrorState(
-                node=self.__error_node(e),
-                type=type(e).__name__,
-                message=str(e),
-                traceback="".join(
-                    traceback.format_exception(type(e), e, e.__traceback__)
-                ),
-            )
-            for e in self._errors
-        ]
+        errors = [_save_error(e, self.__error_node(e)) for e in self._errors]
         return RunState(
             run_id=self.name,
             status=self._status,

@@ -1,6 +1,7 @@
 from ._internal.encoding import Codec
 from .components import Chunk, Node
 from .errors import (
+    RestoredError,
     UnregisteredTaskError,
     UnserializableNodeError,
     UnserializableValueError,
@@ -30,6 +31,7 @@ __all__ = [
     "Node",
     "NodeState",
     "NodeStatus",
+    "RestoredError",
     "RunState",
     "RunStatus",
     "TaskRegistry",

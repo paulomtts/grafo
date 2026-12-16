@@ -78,6 +78,19 @@ class UnserializableValueError(Exception):
         self.slot = slot
 
 
+class RestoredError(Exception):
+    """
+    Stands for an error loaded from a saved run by `TreeExecutor.restore()`. The original exception object is gone after a save; this keeps what was saved.
+
+    `error_type` is the original exception's class name, for example `ValueError`. `traceback` is the saved traceback text. `str(error)` is the original message.
+    """
+
+    def __init__(self, message: str, *, error_type: str, traceback: str = "") -> None:
+        super().__init__(message)
+        self.error_type = error_type
+        self.traceback = traceback
+
+
 class UnsupportedSchemaError(ValueError):
     """
     Exception raised when a saved run's `schema` is missing or is not one this version of grafo reads.
