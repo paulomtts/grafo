@@ -443,6 +443,9 @@ class TreeExecutor(Generic[N]):
         # ? REASON: on_checkpoint calls never overlap. Not `_lock` (the
         # worker-pool lock), so a hook that stops the tree cannot deadlock.
         self._checkpoint_lock = asyncio.Lock()
+        # ? REASON: restore() built this executor from a state saved while the
+        # run was RUNNING (a crash save). resume() accepts it once.
+        self._restored_running = False
 
     def __repr__(self):
         expression = (
@@ -628,7 +631,9 @@ class TreeExecutor(Generic[N]):
         stored. `clock` becomes the new executor's clock. A node saved as
         `running` is restored as `ready`. Each saved error becomes a
         `RestoredError`. `on_checkpoint` becomes the new executor's hook; it
-        is not stored in `state` and `restore()` never calls it.
+        is not stored in `state` and `restore()` never calls it. A state
+        saved with status `running` (a crash save) can be resumed once with
+        `resume()`.
 
         Raises:
             TypeError: `on_checkpoint` is neither None nor callable.
@@ -654,6 +659,7 @@ class TreeExecutor(Generic[N]):
             on_checkpoint=on_checkpoint,
         )
         executor._status = RunStatus(state.status)
+        executor._restored_running = executor._status is RunStatus.RUNNING
         for saved_error in state.errors:
             error = RestoredError(
                 saved_error.message,
@@ -955,7 +961,9 @@ class TreeExecutor(Generic[N]):
         Runs a FAILED or PAUSED run again from where it stopped, on this
         executor or on one built by `restore()`, and returns a new list with
         the results produced during this call only (`[]` when no node is
-        ready).
+        ready). After a crash, an executor that `restore()` built from a
+        state saved while the run was `running` (for example by
+        `on_checkpoint`) can be resumed once too.
 
         The nodes to run are worked out from the graph and the event log:
         failed nodes, nodes whose last run started and did not finish, roots
@@ -967,13 +975,16 @@ class TreeExecutor(Generic[N]):
         is recorded during this call; earlier errors stay in `errors`.
 
         Raises:
-            RunStatusError: the status is not FAILED or PAUSED. Nothing changes.
+            RunStatusError: the status is not FAILED or PAUSED, and this is
+                not an executor that `restore()` built from a `running` state
+                and that no `resume()` has started on yet. Nothing changes.
             TypeError: the clock did not return a `datetime.datetime`.
             ValueError: the clock returned a naive datetime.
             Any error the clock raises. On a clock error nothing changes.
         """
         status = self._status
-        if status not in (RunStatus.FAILED, RunStatus.PAUSED):
+        crash_save = status is RunStatus.RUNNING and self._restored_running
+        if status not in (RunStatus.FAILED, RunStatus.PAUSED) and not crash_save:
             raise RunStatusError(
                 f"Cannot resume run {self.name!r}: its status is {status.value!r}; "
                 f"only 'failed' and 'paused' runs can be resumed.",
@@ -982,6 +993,7 @@ class TreeExecutor(Generic[N]):
         # ? REASON: read the clock before anything changes, so a failing clock
         # leaves the executor untouched.
         resumed_at = self._now()
+        self._restored_running = False  # ? REASON: a crash save resumes once
         ready = _ready_nodes(self._roots, self._events)
         ran_before = {e.node for e in self._events if e.type == "node_started"}
 

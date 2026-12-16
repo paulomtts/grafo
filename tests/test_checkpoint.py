@@ -16,12 +16,14 @@ from typing import Any
 import pytest
 
 from grafo import (
+    Event,
     HookRegistry,
     Node,
     NodeState,
     NodeStatus,
     RunState,
     RunStatus,
+    RunStatusError,
     TaskRegistry,
     TreeExecutor,
     UnserializableNodeError,
@@ -740,3 +742,158 @@ async def test_resume_after_failing_hook_runs_the_unqueued_child():
         ("completed", None),
     ]
     assert_gapless(executor)
+
+
+# --- crash recovery (integration) -----------------------------------------------
+
+
+def log(*entries: tuple[str, str | None]) -> list[Event]:
+    """Events from `(type, node)` pairs, with `seq` 1, 2, ... and `at` START.
+    `node_finished` gets `{"runtime": 0.0}`."""
+    events = []
+    for seq, (kind, node) in enumerate(entries, start=1):
+        data = {"runtime": 0.0} if kind == "node_finished" else None
+        events.append(Event(seq=seq, at=START, type=kind, node=node, data=data))
+    return events
+
+
+def roundtrip(state: RunState) -> RunState:
+    """`state` after `to_dict()`, a JSON text round trip and `from_dict()`."""
+    return RunState.from_dict(json.loads(json.dumps(state.to_dict(), allow_nan=False)))
+
+
+@pytest.mark.asyncio
+async def test_crash_restore_from_last_call_and_resume():
+    old: dict[str, int] = {}
+    a, b, c = [Node(counting_task(n, old), uuid=n, timeout=5) for n in "abc"]
+    await a.connect(b)
+    await b.connect(c)
+    recorder = Recorder()
+    live = TreeExecutor(
+        uuid="run-crash", roots=[a], clock=TickClock(), on_checkpoint=recorder
+    )
+    await run(live)
+    assert last(recorder.states[0]) == ("node_finished", "a")
+    blob = recorder.blobs[0]  # the last save before the process died
+
+    TaskRegistry.clear()  # a new process
+    new: dict[str, int] = {}
+    for name in "abc":
+        counting_task(name, new)
+    recorder2 = Recorder()
+    executor = TreeExecutor.restore(
+        RunState.from_dict(json.loads(blob)),
+        clock=TickClock(),
+        on_checkpoint=recorder2,
+    )
+    assert executor.status is RunStatus.RUNNING
+    assert recorder2.calls == []
+
+    out = await resume(executor)
+
+    a2 = executor.roots[0]
+    b2 = a2.children[0]
+    c2 = b2.children[0]
+    assert executor.status is RunStatus.COMPLETED
+    assert new == {"b": 1, "c": 1}
+    assert [a2.runs, b2.runs, c2.runs] == [1, 1, 1]
+    assert out == [b2, c2]
+    assert [(e.type, e.node) for e in executor.events] == [
+        ("run_started", None),
+        ("node_started", "a"),
+        ("node_finished", "a"),
+        ("resumed", None),
+        ("node_started", "b"),
+        ("node_finished", "b"),
+        ("node_started", "c"),
+        ("node_finished", "c"),
+        ("completed", None),
+    ]
+    assert_gapless(executor)
+    assert [last(s) for s in recorder2.states] == [
+        ("node_finished", "b"),
+        ("node_finished", "c"),
+        ("completed", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_crash_save_with_a_running_node_reruns_it():
+    old: dict[str, int] = {}
+    r = Node(counting_task("r", old), uuid="r", timeout=5)
+    x = Node(counting_task("x", old, delay=0.1), uuid="x", timeout=5)
+    y = Node(counting_task("y", old), uuid="y", timeout=5)
+    await r.connect(x)
+    await r.connect(y)
+    recorder = Recorder()
+    live = TreeExecutor(
+        uuid="run-crash-x", roots=[r], clock=TickClock(), on_checkpoint=recorder
+    )
+    await run(live)
+    index = [last(s) for s in recorder.states].index(("node_finished", "y"))
+    saved = recorder.states[index]
+    assert [e.type for e in saved.events if e.node == "x"] == ["node_started"]
+    assert saved.nodes["x"].status is NodeStatus.READY  # running, saved as ready
+    blob = recorder.blobs[index]
+
+    TaskRegistry.clear()  # a new process
+    new: dict[str, int] = {}
+    for name in "rxy":
+        counting_task(name, new)
+    executor = TreeExecutor.restore(
+        RunState.from_dict(json.loads(blob)), clock=TickClock()
+    )
+
+    out = await resume(executor)
+
+    r2 = executor.roots[0]
+    x2, y2 = r2.children
+    assert executor.status is RunStatus.COMPLETED
+    assert new == {"x": 1}
+    assert [r2.runs, x2.runs, y2.runs] == [1, 2, 1]
+    assert out == [x2]
+    assert_gapless(executor)
+
+
+@pytest.mark.asyncio
+async def test_resume_running_state_only_once():
+    counts: dict[str, int] = {}
+    counting_task("slow", counts, delay=0.05)
+    state = RunState(
+        run_id="run-crash-twice",
+        status=RunStatus.RUNNING,
+        saved_at=START,
+        roots=["a"],
+        nodes={"a": saved_node("slow", status=NodeStatus.READY, runs=1)},
+        events=log(("run_started", None), ("node_started", "a")),
+    )
+    clock = FixedClock()
+    executor = TreeExecutor.restore(roundtrip(state), clock=clock)
+    assert executor.status is RunStatus.RUNNING
+
+    first = asyncio.create_task(executor.resume())
+    await asyncio.sleep(0.01)
+    events_before = executor.events
+    calls_before = clock.calls
+    with pytest.raises(RunStatusError) as info:
+        await executor.resume()
+
+    assert info.value.status is RunStatus.RUNNING
+    assert str(info.value) == (
+        "Cannot resume run 'run-crash-twice': its status is 'running'; "
+        "only 'failed' and 'paused' runs can be resumed."
+    )
+    assert executor.status is RunStatus.RUNNING
+    assert executor.events == events_before
+    assert clock.calls == calls_before
+
+    out = await asyncio.wait_for(first, timeout=3.0)
+
+    assert out == [executor.roots[0]]
+    assert executor.status is RunStatus.COMPLETED
+    assert counts == {"slow": 1}
+    assert executor.roots[0].runs == 2
+    assert [e.type for e in executor.events].count("resumed") == 1
+    with pytest.raises(RunStatusError) as info:
+        await executor.resume()
+    assert info.value.status is RunStatus.COMPLETED
