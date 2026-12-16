@@ -55,7 +55,7 @@ class Node(Generic[N]):
     :param kwargs: Optional; the keyword arguments to pass to the coroutine.
     :param uuid: The unique identifier of the node.
     :param metadata: Optional; a dict containing at least "name" and "description" for the node.
-    :param timeout: Optional; the timeout for the node. If not provided, a warning will be logged.
+    :param timeout: Optional; the timeout in seconds for the node's coroutine. Defaults to 60.0. If None, no timeout is applied and a warning is logged.
 
     Additionally, the following optional event callback parameters can be provided as a tuple:
       (callback, fixed_kwargs)
@@ -66,7 +66,11 @@ class Node(Generic[N]):
     :param on_before_run: Optional; a tuple (callback, fixed_kwargs) triggered before the node's coroutine is executed via `run()`.
     :param on_after_run: Optional; a tuple (callback, fixed_kwargs) triggered after the node's coroutine is executed via `run()`.
 
-    **Important:** All coroutines and callbacks are automatically called with the node instance (self) as the first (positional) argument.
+    **Important:** The coroutine and the event callbacks (`on_connect`, `on_disconnect`, `on_before_run`,
+    `on_after_run`) are called with keyword arguments only: the coroutine with the node's `kwargs`, each
+    callback with its `fixed_kwargs`. The node instance is not passed to them. The exception is an
+    `on_before_forward` callback given to `connect()`: it receives the forwarded value as its first
+    positional argument (or as the keyword-only argument `forward_data`).
     """
 
     AUTO = _AUTO_FORWARD_SENTINEL
@@ -112,7 +116,7 @@ class Node(Generic[N]):
         ] = {}
         if not timeout:
             logger.warning(
-                "Node %s was given no timeout. Defaulting to 60 seconds to avoid running indefinitely.",
+                "Node %s was given no timeout. No timeout will be applied, so it may run indefinitely.",
                 self.uuid,
             )
 
