@@ -26,7 +26,8 @@ from grafo import (
 
 START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
-# The public names of grafo before this change. pause() adds none.
+# The public names of grafo. pause() adds none; the list includes Pause,
+# added by card e62ad122 (raise Pause from a node).
 EXPORTS = [
     "Chunk",
     "Codec",
@@ -38,6 +39,7 @@ EXPORTS = [
     "Node",
     "NodeState",
     "NodeStatus",
+    "Pause",
     "RestoredError",
     "RunState",
     "RunStatus",

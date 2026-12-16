@@ -38,7 +38,8 @@ class NodeStatus(str, Enum):
 
     - PENDING: never put on the executor's work queue.
     - READY: on the work queue, or taken off it and discarded without starting
-      (a failure or a `stop_tree()` stopped the run first).
+      (a failure or a `stop_tree()` stopped the run first), or its last run
+      raised `Pause` (it runs again on `resume()`).
     - RUNNING: a worker started it and its run has not ended.
     - DONE: its last run ended without an exception.
     - FAILED: its last run raised an exception.
@@ -114,13 +115,14 @@ class Event:
     - at: aware UTC time from the executor's clock when the event was appended.
     - type: `"run_started"`, `"node_started"`, `"node_finished"`,
       `"node_failed"`, `"pause_requested"` (appended by
-      `TreeExecutor.pause()`), `"paused"` (appended when a pausing run
-      stops), `"resumed"` (appended by `TreeExecutor.resume()`),
-      `"completed"`, `"failed"` or `"cancelled"`.
+      `TreeExecutor.pause()` or when a node raises `Pause`), `"paused"`
+      (appended when a pausing run stops), `"resumed"` (appended by
+      `TreeExecutor.resume()`), `"completed"`, `"failed"` or `"cancelled"`.
     - node: the node's uuid for node events; None for run events.
     - data: extra fields for the type, or None. `node_finished` has
       `{"runtime": float}`; `node_failed` has `{"type": str, "message": str}`;
-      `pause_requested` has `{"by": "host"}`.
+      `pause_requested` has `{"by": "host"}` (from `TreeExecutor.pause()`)
+      or `{"by": <node uuid>}` (from a node that raised `Pause`).
     """
 
     seq: int

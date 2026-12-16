@@ -106,6 +106,21 @@ class UnsupportedSchemaError(ValueError):
         self.schema = schema
 
 
+class Pause(Exception):
+    """
+    Control flow, not an error. Raise it inside a node, from its coroutine or
+    one of its hooks, to pause the run: `raise grafo.Pause()`.
+
+    The executor treats it as a pause request from that node, as if
+    `TreeExecutor.pause()` had been called, but `pause_requested` has
+    `data={"by": <node uuid>}`. The node is not done: it has no result, its
+    children are not queued, and it goes back to READY. `run()`, `yielding()`
+    or `resume()` returns with status PAUSED once the other running nodes
+    finish, and `TreeExecutor.resume()` runs the node again from its start.
+    Nothing is added to `errors`. Its message and arguments are not stored.
+    """
+
+
 class RunStatusError(RuntimeError):
     """
     Exception raised when a method is called while the run is in a status that does not allow it, for example `TreeExecutor.resume()` on a run that completed.

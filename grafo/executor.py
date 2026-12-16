@@ -16,6 +16,7 @@ from grafo._internal.encoding import Codec, decode, encode
 
 from .components import Chunk, Node
 from .errors import (
+    Pause,
     RestoredError,
     RunStatusError,
     UnregisteredTaskError,
@@ -751,6 +752,15 @@ class TreeExecutor(Generic[N]):
                 logger.info(
                     f"{'|   ' * (node.metadata.level - 1) + ('|   ' if node.metadata.level > 0 else '')}\033[92m\033[4mCompleted\033[0m {node} in {node.metadata.runtime} seconds"
                 )
+            except Pause:
+                # ? REASON: control flow, not an error. The node is not done: it
+                # goes back to READY with no result and runs again on resume().
+                node.status = NodeStatus.READY
+                self.__request_pause(node.uuid)
+                self._stop.set()  # ? REASON: also when already PAUSING or CANCELLED
+                logger.info(
+                    f"{'|   ' * node.metadata.level}\033[4m\033[93mPaused\033[0m by {node}"
+                )
             except Exception as e:  # noqa: BLE001 - isolate failing node coroutines; errors are recorded in executor.errors
                 node.status = NodeStatus.FAILED
                 self.__log(
@@ -852,11 +862,24 @@ class TreeExecutor(Generic[N]):
         it waits for nothing. A pause is not an error: it adds nothing to
         `errors`. If a node error is recorded before the run stops, the run
         ends FAILED instead. `stop_tree()` after `pause()` cancels the run.
+
+        A node can also pause the run by raising `grafo.Pause`: that requests
+        the pause with `data={"by": <node uuid>}` and leaves that node READY,
+        with no result, to run again on `resume()`.
+        """
+        self.__request_pause("host")
+
+    def __request_pause(self, by: str) -> None:
+        """
+        The pause request shared by `pause()` (`by="host"`) and a node that
+        raises `Pause` (`by=<node uuid>`). Does nothing unless `status` is
+        RUNNING. While RUNNING: status PAUSING, one `pause_requested` event
+        with `data={"by": by}`, then the stop flag.
         """
         if self._status is not RunStatus.RUNNING:
             return
         self._status = RunStatus.PAUSING
-        self.__log("pause_requested", data={"by": "host"})
+        self.__log("pause_requested", data={"by": by})
         self._stop.set()
 
     async def stop_tree(self) -> None:
