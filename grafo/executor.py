@@ -5,7 +5,7 @@ import inspect
 import time
 import traceback
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Generic, TypeVar
@@ -371,6 +371,15 @@ def _clear_forwarded(node: Node) -> None:
             child.kwargs.pop(target[0], None)
 
 
+def _check_on_checkpoint(value: Any) -> None:
+    """Raises TypeError when `value` is neither None nor callable."""
+    if value is not None and not callable(value):
+        raise TypeError(
+            "on_checkpoint must be an async callable or None, "
+            f"got {type(value).__name__}"
+        )
+
+
 class TreeExecutor(Generic[N]):
     """
     Processes a tree of nodes concurrently. Rules:
@@ -387,6 +396,10 @@ class TreeExecutor(Generic[N]):
             time as a timezone-aware datetime. Defaults to
             `datetime.now(timezone.utc)`. The executor reads wall-clock time only
             through it, converted to UTC. It is not called at construction.
+        on_checkpoint: Optional; an async callable that takes a `RunState`.
+            It is awaited with a new `snapshot()` after every `node_finished`
+            and `node_failed` event and once when the run ends; two calls
+            never overlap, and a slow save slows the tree.
     """
 
     def __init__(
@@ -395,11 +408,14 @@ class TreeExecutor(Generic[N]):
         description: str | None = "",
         roots: list[Node] | None = None,
         clock: Callable[[], datetime] | None = None,
+        on_checkpoint: Callable[[RunState], Awaitable[Any]] | None = None,
     ):
+        _check_on_checkpoint(on_checkpoint)
         self._uuid = uuid or str(uuid4())
         self._description = description
         self._roots = roots or []
         self._clock = clock
+        self._on_checkpoint = on_checkpoint
 
         self._workers = []
         self._busy = 0  # ? REASON: workers currently inside node.run(), never removable
@@ -423,6 +439,9 @@ class TreeExecutor(Generic[N]):
         # ? REASON: len(errors) when the latest resume() started. Errors before
         # it are history, so only errors past this mark make a run FAILED.
         self._errors_at_resume = 0
+        # ? REASON: on_checkpoint calls never overlap. Not `_lock` (the
+        # worker-pool lock), so a hook that stops the tree cannot deadlock.
+        self._checkpoint_lock = asyncio.Lock()
 
     def __repr__(self):
         expression = (
@@ -594,6 +613,7 @@ class TreeExecutor(Generic[N]):
         *,
         codec: Codec | None = None,
         clock: Callable[[], datetime] | None = None,
+        on_checkpoint: Callable[[RunState], Awaitable[Any]] | None = None,
     ) -> "TreeExecutor":
         """
         Builds a new executor that holds the run saved in `state`: the same
@@ -606,14 +626,17 @@ class TreeExecutor(Generic[N]):
         `HookRegistry`. `codec` decodes `{"$codec": ...}` values; it is not
         stored. `clock` becomes the new executor's clock. A node saved as
         `running` is restored as `ready`. Each saved error becomes a
-        `RestoredError`.
+        `RestoredError`. `on_checkpoint` becomes the new executor's hook; it
+        is not stored in `state` and `restore()` never calls it.
 
         Raises:
+            TypeError: `on_checkpoint` is neither None nor callable.
             ValueError: a root or an edge end is not in `state.nodes`.
             UnregisteredTaskError: a task or hook name is not registered.
             UnserializableValueError: a value cannot be decoded; `node` and
                 `slot` say where it is.
         """
+        _check_on_checkpoint(on_checkpoint)
         _check_structure(state)
         nodes: dict[str, Node] = {}
         for uuid, saved in state.nodes.items():
@@ -627,6 +650,7 @@ class TreeExecutor(Generic[N]):
             description=state.description,
             roots=[nodes[uuid] for uuid in state.roots],
             clock=clock,
+            on_checkpoint=on_checkpoint,
         )
         executor._status = RunStatus(state.status)
         for saved_error in state.errors:
@@ -723,48 +747,58 @@ class TreeExecutor(Generic[N]):
             self._busy += 1
             node.status = NodeStatus.RUNNING
             node.runs += 1
+            finished = False
             try:
-                self.__log("node_started", node.uuid)
-                # Run the node
-                logger.info(
-                    f"{'|   ' * node.metadata.level}\033[4m\033[93mRunning\033[0m {node}"
-                )
-                if inspect.isasyncgenfunction(node.coroutine):
-                    async for result in node.run_yielding():
-                        self._output.append(result)
-                else:
-                    await node.run()
-                    self._output.append(node)
-                node.status = NodeStatus.DONE
-                self.__log(
-                    "node_finished", node.uuid, {"runtime": node.metadata.runtime}
-                )
+                try:
+                    self.__log("node_started", node.uuid)
+                    # Run the node
+                    logger.info(
+                        f"{'|   ' * node.metadata.level}\033[4m\033[93mRunning\033[0m {node}"
+                    )
+                    if inspect.isasyncgenfunction(node.coroutine):
+                        async for result in node.run_yielding():
+                            self._output.append(result)
+                    else:
+                        await node.run()
+                        self._output.append(node)
+                    node.status = NodeStatus.DONE
+                    self.__log(
+                        "node_finished", node.uuid, {"runtime": node.metadata.runtime}
+                    )
+                    finished = True
+                except Exception as e:  # noqa: BLE001 - isolate failing node coroutines; errors are recorded in executor.errors
+                    node.status = NodeStatus.FAILED
+                    self.__log(
+                        "node_failed",
+                        node.uuid,
+                        {"type": type(e).__name__, "message": str(e)},
+                    )
+                    self._errors.append(e)
+                    self._error_nodes.append((e, node.uuid))
+                    logger.error(
+                        f"{'|   ' * (node.metadata.level - 1) + ('|---' if node.metadata.level > 0 else '')}\033[4;31mError\033[0m on {node}: {e}",
+                        exc_info=True,
+                    )
+                    self._stop.set()
 
-                # Enqueue children only when all of each child's parents have completed
-                for child in node.children:
-                    if self._stop.is_set():
-                        break
-                    if child not in self._enqueued_nodes and all(
-                        e.is_set() for e in child._parent_events
-                    ):
-                        self.__enqueue(child)
-                logger.info(
-                    f"{'|   ' * (node.metadata.level - 1) + ('|   ' if node.metadata.level > 0 else '')}\033[92m\033[4mCompleted\033[0m {node} in {node.metadata.runtime} seconds"
-                )
-            except Exception as e:  # noqa: BLE001 - isolate failing node coroutines; errors are recorded in executor.errors
-                node.status = NodeStatus.FAILED
-                self.__log(
-                    "node_failed",
-                    node.uuid,
-                    {"type": type(e).__name__, "message": str(e)},
-                )
-                self._errors.append(e)
-                self._error_nodes.append((e, node.uuid))
-                logger.error(
-                    f"{'|   ' * (node.metadata.level - 1) + ('|---' if node.metadata.level > 0 else '')}\033[4;31mError\033[0m on {node}: {e}",
-                    exc_info=True,
-                )
-                self._stop.set()
+                # ? REASON: outside the node's try, so a failing save is not a
+                # node failure; while this worker is still busy, so queue.join()
+                # cannot return during the call; and before any child is
+                # queued, so a failing save stops the tree before a child starts.
+                await self.__checkpoint()
+
+                if finished:
+                    # Enqueue children only when all of each child's parents have completed
+                    for child in node.children:
+                        if self._stop.is_set():
+                            break
+                        if child not in self._enqueued_nodes and all(
+                            e.is_set() for e in child._parent_events
+                        ):
+                            self.__enqueue(child)
+                    logger.info(
+                        f"{'|   ' * (node.metadata.level - 1) + ('|   ' if node.metadata.level > 0 else '')}\033[92m\033[4mCompleted\033[0m {node} in {node.metadata.runtime} seconds"
+                    )
             finally:
                 self._busy -= 1  # before adjust, so this worker already reads as idle
                 self._queue.task_done()
@@ -805,16 +839,17 @@ class TreeExecutor(Generic[N]):
             self._status = RunStatus.RUNNING
             self.__append(at, "run_started")
 
-    def __mark_ended(self):
+    def __mark_ended(self) -> bool:
         """
         Decides the terminal status when a run ends. A node error gives FAILED,
         even after a user stop. Otherwise RUNNING becomes COMPLETED and
         CANCELLED stays CANCELLED. A terminal status never changes again.
+        Returns True when it appended the terminal event.
         """
         if self._terminal_logged:
-            return
+            return False
         if self._status not in (RunStatus.RUNNING, RunStatus.CANCELLED):
-            return
+            return False
         at = self.__stamp()  # ? REASON: before the decision, so a clock error FAILs
         if len(self._errors) > self._errors_at_resume:
             self._status = RunStatus.FAILED
@@ -822,6 +857,28 @@ class TreeExecutor(Generic[N]):
             self._status = RunStatus.COMPLETED
         self._terminal_logged = True
         self.__append(at, self._status.value)
+        return True
+
+    async def __checkpoint(self) -> bool:
+        """
+        Awaits `on_checkpoint` once with a new `snapshot()`, taken inside
+        `_checkpoint_lock` so calls never overlap and each call sees every
+        event the previous one saw. Does nothing without a hook. Returns
+        True.
+        """
+        if self._on_checkpoint is None:
+            return True
+        async with self._checkpoint_lock:
+            await self._on_checkpoint(self.snapshot())
+        return True
+
+    async def __end_run(self) -> None:
+        """
+        Ends a run: `__mark_ended()`, then, when it appended the terminal
+        event, the terminal `on_checkpoint` call.
+        """
+        if self.__mark_ended():
+            await self.__checkpoint()
 
     async def stop_tree(self) -> None:
         """
@@ -865,7 +922,7 @@ class TreeExecutor(Generic[N]):
         await self._queue.join()
         await self.__shutdown()
         await asyncio.gather(*self._workers, return_exceptions=True)
-        self.__mark_ended()
+        await self.__end_run()
 
         end_time = time.perf_counter()
         logger.info(
@@ -931,7 +988,7 @@ class TreeExecutor(Generic[N]):
         await self._queue.join()
         await self.__shutdown()
         await asyncio.gather(*self._workers, return_exceptions=True)
-        self.__mark_ended()
+        await self.__end_run()
         return self._output
 
     async def yielding(
@@ -977,7 +1034,7 @@ class TreeExecutor(Generic[N]):
         # ? REASON: Yield any remaining results safely
         while self._output:
             yield self._output.pop(0)
-        self.__mark_ended()
+        await self.__end_run()
 
         end_time = time.perf_counter()
         logger.info(
