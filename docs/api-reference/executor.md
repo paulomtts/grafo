@@ -122,8 +122,8 @@ def status(self) -> RunStatus:
 |---|---|---|
 | `CREATED` | `"created"` | The executor exists and no run has started. |
 | `RUNNING` | `"running"` | `run()` or `yielding()` is running nodes. |
-| `PAUSING` | `"pausing"` | Reserved for a later release. Not set yet. |
-| `PAUSED` | `"paused"` | Reserved for a later release. Not set yet. |
+| `PAUSING` | `"pausing"` | `pause()` was called; running nodes finish, no new node starts. |
+| `PAUSED` | `"paused"` | A pausing run stopped with no error; `resume()` continues it. |
 | `COMPLETED` | `"completed"` | The run ended with no node error and no user `stop_tree()` call. |
 | `FAILED` | `"failed"` | The run ended and at least one node raised (`executor.errors` is not empty). |
 | `CANCELLED` | `"cancelled"` | The user called `stop_tree()` before the run ended, and no node raised. |
@@ -294,6 +294,35 @@ for leaf in leaves:
     print(f"  - {leaf.uuid}")
 ```
 
+### pause
+
+```python
+def pause(self) -> None:
+    """
+    Pause a running tree between nodes. Synchronous and idempotent.
+    """
+```
+
+`pause()` sets a flag and returns at once. It never waits and never raises, so a hook or a node coroutine that holds the executor can call it.
+
+- It does nothing unless `executor.status` is `RunStatus.RUNNING`. A second call, a call before `run()`, and a call after the run has ended change nothing.
+- While `RUNNING`, it sets `status` to `PAUSING` and appends one `pause_requested` event with `data == {"by": "host"}`.
+- No new node starts and no child is queued. The nodes that are already running finish normally: their output is forwarded, their hooks run, and their results are returned. Queued nodes are dropped from the queue and stay `READY`.
+- When the running nodes have finished, `run()`, `yielding()` or `resume()` returns with `status` `PAUSED` and one `paused` event. A pause is not an error: nothing is added to `executor.errors`.
+- If a node raises before the run stops, the run ends `FAILED` instead. `stop_tree()` after `pause()` cancels the run.
+- `await executor.resume()` on the same executor runs the rest of the tree. Each node runs once across the pause.
+
+**Example:**
+```python
+async def pause_and_resume(executor: TreeExecutor) -> None:
+    task = asyncio.create_task(executor.run())
+    await asyncio.sleep(1)
+    executor.pause()  # no await: returns at once
+    await task  # returns when the running nodes have finished
+    assert executor.status is RunStatus.PAUSED
+    await executor.resume()
+```
+
 ### stop_tree
 
 ```python
@@ -306,7 +335,7 @@ async def stop_tree(self) -> None:
     """
 ```
 
-Calling `stop_tree()` yourself sets `executor.status` to `RunStatus.CANCELLED` at once, if the run has not ended yet (`CREATED` or `RUNNING`). If a node that was still running raises after that, the run ends `FAILED`. A call after the run has ended does not change `status`. If you call `stop_tree()` before `run()`, the later `run()` runs no node and returns `[]`, and `status` stays `CANCELLED`.
+Calling `stop_tree()` yourself sets `executor.status` to `RunStatus.CANCELLED` at once, if the run has not ended yet (`CREATED`, `RUNNING` or `PAUSING`). If a node that was still running raises after that, the run ends `FAILED`. A call after the run has ended does not change `status`. If you call `stop_tree()` before `run()`, the later `run()` runs no node and returns `[]`, and `status` stays `CANCELLED`.
 
 **Example:**
 ```python
