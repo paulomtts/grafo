@@ -1,3 +1,6 @@
+from typing import Any
+
+
 class SafeExecutionError(Exception):
     """
     Exception raised when a method is called on a running node.
@@ -50,3 +53,15 @@ class UnserializableValueError(Exception):
     def __init__(self, message: str, *, path: str) -> None:
         super().__init__(message)
         self.path = path
+
+
+class UnsupportedSchemaError(ValueError):
+    """
+    Exception raised when a saved run's `schema` is missing or is not one this version of grafo reads.
+
+    `schema` holds the value found, or None when the key was missing.
+    """
+
+    def __init__(self, message: str, *, schema: Any) -> None:
+        super().__init__(message)
+        self.schema = schema

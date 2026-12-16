@@ -1,10 +1,16 @@
-"""Run-level and node-level state types for grafo, and the `Event` entries
-of a `TreeExecutor`'s event log."""
+"""Run-level and node-level state types for grafo, the `Event` entries of a
+`TreeExecutor`'s event log, and the saved-run types (`RunState`, `NodeState`,
+`EdgeState`, `ErrorState`, `HookState`) that turn into plain JSON data with
+`to_dict()` and back with `from_dict()`."""
 
-from dataclasses import dataclass
-from datetime import datetime
+import copy
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, ClassVar
+
+from .errors import UnsupportedSchemaError
 
 
 class RunStatus(str, Enum):
@@ -50,6 +56,55 @@ class NodeStatus(str, Enum):
     FAILED = "failed"
 
 
+def _format_time(value: datetime, name: str) -> str:
+    """
+    Writes an aware datetime as an ISO 8601 UTC string with a `Z` suffix.
+    Raises ValueError naming `name` for a naive datetime.
+    """
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be an aware datetime, got naive {value!r}.")
+    text = value.astimezone(timezone.utc).isoformat()
+    return text[: -len("+00:00")] + "Z"
+
+
+def _parse_time(value: Any, name: str) -> datetime:
+    """
+    Reads an ISO 8601 string with a `Z` or `±HH:MM` offset and returns an
+    aware datetime in UTC. Raises ValueError for a string with no offset or
+    one that is not an ISO time, TypeError for a non-string.
+    """
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be an ISO 8601 string, got {value!r}.")
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"{name} is not an ISO 8601 time: {value!r}.") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{name} has no UTC offset: {value!r}.")
+    return parsed.astimezone(timezone.utc)
+
+
+def _require_mapping(data: Any, name: str) -> Mapping[str, Any]:
+    """Raises TypeError unless `data` is a mapping."""
+    if not isinstance(data, Mapping):
+        raise TypeError(
+            f"{name}.from_dict() needs a mapping, got {type(data).__name__}."
+        )
+    return data
+
+
+def _event_to_dict(event: "Event", name: str) -> dict[str, Any]:
+    """`Event.to_dict()`, with `name` used for the `at` field in errors."""
+    return {
+        "seq": event.seq,
+        "at": _format_time(event.at, name),
+        "type": event.type,
+        "node": event.node,
+        "data": copy.deepcopy(event.data),
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class Event:
     """
@@ -69,3 +124,279 @@ class Event:
     type: str
     node: str | None = None
     data: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Returns `{seq, at, type, node, data}` with `at` as a UTC `Z` string."""
+        return _event_to_dict(self, "at")
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "Event":
+        """Builds an `Event` from the dict `to_dict()` returns."""
+        data = _require_mapping(data, "Event")
+        return cls(
+            seq=data["seq"],
+            at=_parse_time(data["at"], "at"),
+            type=data["type"],
+            node=data.get("node"),
+            data=copy.deepcopy(data.get("data")),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HookState:
+    """
+    One saved hook: its registered name and its encoded fixed kwargs.
+    Saved as `{"hook": name, "kwargs": {...}}`.
+    """
+
+    hook: str
+    kwargs: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Returns `{hook, kwargs}`; `kwargs` is a deep copy."""
+        return {"hook": self.hook, "kwargs": copy.deepcopy(self.kwargs)}
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "HookState":
+        """Builds a `HookState` from the dict `to_dict()` returns."""
+        data = _require_mapping(data, "HookState")
+        return cls(hook=data["hook"], kwargs=copy.deepcopy(data.get("kwargs", {})))
+
+
+def _hook_to_dict(hook: HookState | None) -> dict[str, Any] | None:
+    return None if hook is None else hook.to_dict()
+
+
+def _hook_from_dict(data: Any) -> HookState | None:
+    return None if data is None else HookState.from_dict(data)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EdgeState:
+    """
+    One saved parent → child edge. Saved with the keys `from` and `to`
+    (`from` is a Python keyword, so the fields are `parent` and `child`).
+
+    - forward: the child parameter the parent's output is forwarded into.
+    - on_before_forward: the hook that runs before forwarding, or None.
+    """
+
+    parent: str
+    child: str
+    forward: str | None = None
+    on_before_forward: HookState | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Returns `{from, to, forward, on_before_forward}`."""
+        return {
+            "from": self.parent,
+            "to": self.child,
+            "forward": self.forward,
+            "on_before_forward": _hook_to_dict(self.on_before_forward),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "EdgeState":
+        """Builds an `EdgeState` from the dict `to_dict()` returns."""
+        data = _require_mapping(data, "EdgeState")
+        return cls(
+            parent=data["from"],
+            child=data["to"],
+            forward=data.get("forward"),
+            on_before_forward=_hook_from_dict(data.get("on_before_forward")),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ErrorState:
+    """
+    One saved error: the failing node's uuid (None for an error not raised by
+    a node), the exception class name, its message and its traceback text.
+    """
+
+    node: str | None = None
+    type: str
+    message: str
+    traceback: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Returns `{node, type, message, traceback}`."""
+        return {
+            "node": self.node,
+            "type": self.type,
+            "message": self.message,
+            "traceback": self.traceback,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "ErrorState":
+        """Builds an `ErrorState` from the dict `to_dict()` returns."""
+        data = _require_mapping(data, "ErrorState")
+        return cls(
+            node=data.get("node"),
+            type=data["type"],
+            message=data["message"],
+            traceback=data.get("traceback", ""),
+        )
+
+
+_HOOK_SLOTS = ("on_connect", "on_disconnect", "on_before_run", "on_after_run")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class NodeState:
+    """
+    One saved node. Its uuid is not a field: it is the key in `RunState.nodes`.
+
+    - task: the registered task name.
+    - kwargs: the encoded kwargs.
+    - output: the encoded output, or the encoded aggregated output list for a
+      yielding node.
+    - on_connect, on_disconnect, on_before_run, on_after_run: the saved hooks,
+      written together under `"hooks"` (only the ones that are set).
+    """
+
+    task: str
+    status: NodeStatus
+    runs: int
+    level: int
+    timeout: float | None = None
+    kwargs: dict[str, Any] = field(default_factory=dict)
+    output: Any = None
+    runtime: float = 0.0
+    on_connect: HookState | None = None
+    on_disconnect: HookState | None = None
+    on_before_run: HookState | None = None
+    on_after_run: HookState | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """
+        Returns `{task, status, runs, level, timeout, kwargs, output, runtime,
+        hooks}`; `hooks` holds only the hooks that are set.
+        """
+        hooks: dict[str, Any] = {}
+        for slot in _HOOK_SLOTS:
+            hook = getattr(self, slot)
+            if hook is not None:
+                hooks[slot] = hook.to_dict()
+        return {
+            "task": self.task,
+            "status": NodeStatus(self.status).value,
+            "runs": self.runs,
+            "level": self.level,
+            "timeout": self.timeout,
+            "kwargs": copy.deepcopy(self.kwargs),
+            "output": copy.deepcopy(self.output),
+            "runtime": self.runtime,
+            "hooks": hooks,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "NodeState":
+        """
+        Builds a `NodeState` from the dict `to_dict()` returns. `"hooks"` may
+        be missing or None; a hook set to None is not set; a key in `"hooks"`
+        that is not a hook name raises ValueError.
+        """
+        data = _require_mapping(data, "NodeState")
+        hooks = data.get("hooks")
+        if hooks is None:
+            hooks = {}
+        hooks = _require_mapping(hooks, "NodeState hooks")
+        for slot in hooks:
+            if slot not in _HOOK_SLOTS:
+                raise ValueError(
+                    f"Unknown hook {slot!r} in node hooks; "
+                    f"expected one of {', '.join(_HOOK_SLOTS)}."
+                )
+        return cls(
+            task=data["task"],
+            status=NodeStatus(data["status"]),
+            runs=data["runs"],
+            level=data["level"],
+            timeout=data.get("timeout"),
+            kwargs=copy.deepcopy(data.get("kwargs", {})),
+            output=copy.deepcopy(data.get("output")),
+            runtime=data.get("runtime", 0.0),
+            on_connect=_hook_from_dict(hooks.get("on_connect")),
+            on_disconnect=_hook_from_dict(hooks.get("on_disconnect")),
+            on_before_run=_hook_from_dict(hooks.get("on_before_run")),
+            on_after_run=_hook_from_dict(hooks.get("on_after_run")),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunState:
+    """
+    A whole saved run, as plain data. `to_dict()` gives JSON-safe dicts
+    (when the encoded values are JSON data) with `"schema": "grafo.run/1"`;
+    `RunState.from_dict()` reads them back and rejects any other schema with
+    `UnsupportedSchemaError`.
+
+    The values in node kwargs, outputs and hook kwargs are already encoded;
+    this class neither encodes nor decodes them.
+    """
+
+    SCHEMA: ClassVar[str] = "grafo.run/1"
+
+    run_id: str
+    status: RunStatus
+    saved_at: datetime
+    description: str = ""
+    roots: list[str] = field(default_factory=list)
+    nodes: dict[str, NodeState] = field(default_factory=dict)
+    edges: list[EdgeState] = field(default_factory=list)
+    errors: list[ErrorState] = field(default_factory=list)
+    events: list[Event] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """
+        Returns `{schema, run_id, description, status, saved_at, roots, nodes,
+        edges, errors, events}`. Shares no mutable object with the state.
+        Raises ValueError for a naive `saved_at` or event `at`.
+        """
+        return {
+            "schema": self.SCHEMA,
+            "run_id": self.run_id,
+            "description": self.description,
+            "status": RunStatus(self.status).value,
+            "saved_at": _format_time(self.saved_at, "saved_at"),
+            "roots": list(self.roots),
+            "nodes": {uuid: node.to_dict() for uuid, node in self.nodes.items()},
+            "edges": [edge.to_dict() for edge in self.edges],
+            "errors": [error.to_dict() for error in self.errors],
+            "events": [
+                _event_to_dict(event, f"events[{index}].at")
+                for index, event in enumerate(self.events)
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "RunState":
+        """
+        Builds a `RunState` from the dict `to_dict()` returns. Checks
+        `data["schema"]` before reading any other key.
+        """
+        data = _require_mapping(data, "RunState")
+        if "schema" not in data:
+            raise UnsupportedSchemaError(
+                f"Missing run schema; expected {cls.SCHEMA!r}.", schema=None
+            )
+        schema = data["schema"]
+        if type(schema) is not str or schema != cls.SCHEMA:
+            raise UnsupportedSchemaError(
+                f"Unsupported run schema {schema!r}; expected {cls.SCHEMA!r}.",
+                schema=schema,
+            )
+        nodes = _require_mapping(data.get("nodes", {}), "RunState nodes")
+        return cls(
+            run_id=data["run_id"],
+            status=RunStatus(data["status"]),
+            saved_at=_parse_time(data["saved_at"], "saved_at"),
+            description=data.get("description", ""),
+            roots=list(data.get("roots", [])),
+            nodes={uuid: NodeState.from_dict(node) for uuid, node in nodes.items()},
+            edges=[EdgeState.from_dict(edge) for edge in data.get("edges", [])],
+            errors=[ErrorState.from_dict(error) for error in data.get("errors", [])],
+            events=[Event.from_dict(event) for event in data.get("events", [])],
+        )
