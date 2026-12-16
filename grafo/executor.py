@@ -1,5 +1,6 @@
 import asyncio
 import asyncio.log
+import copy
 import inspect
 import time
 import traceback
@@ -10,8 +11,8 @@ from datetime import datetime, timezone
 from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
-from grafo._internal import logger
-from grafo._internal.encoding import Codec, encode
+from grafo._internal import Metadata, logger
+from grafo._internal.encoding import Codec, decode, encode
 
 from .components import Chunk, Node
 from .errors import (
@@ -36,6 +37,7 @@ N = TypeVar("N")
 
 
 _NODE_HOOK_SLOTS = ("on_connect", "on_disconnect", "on_before_run", "on_after_run")
+_TERMINAL_EVENTS = ("completed", "failed", "cancelled")
 
 
 def _label(fn: Any) -> str:
@@ -169,6 +171,90 @@ def _save_error(error: Exception, node: str | None) -> ErrorState:
             traceback.format_exception(type(error), error, error.__traceback__)
         ),
     )
+
+
+def _lookup(
+    registry: type[TaskRegistry] | type[HookRegistry], uuid: str, slot: str, name: str
+) -> Callable[..., Any]:
+    """The function registered as `name`, for slot `slot` of node `uuid`."""
+    return registry.get(name)
+
+
+def _restore_value(
+    uuid: str, slot: str, data: Any, nodes: dict[str, Node], codec: Codec | None
+) -> Any:
+    """Decodes one saved value of slot `slot` of node `uuid`."""
+    return decode(data, nodes=nodes, codec=codec)
+
+
+def _restore_hook(
+    uuid: str,
+    slot: str,
+    saved: HookState | None,
+    nodes: dict[str, Node],
+    codec: Codec | None,
+) -> tuple[Callable[..., Any], dict[str, Any]] | None:
+    """Rebuilds one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or None."""
+    if saved is None:
+        return None
+    callback = _lookup(HookRegistry, uuid, slot, saved.hook)
+    kwargs = _restore_value(uuid, f"{slot}.kwargs", saved.kwargs, nodes, codec)
+    return (callback, kwargs)
+
+
+def _create_node(uuid: str, saved: NodeState) -> Node:
+    """
+    Pass 1 of `restore()`: a new Node with its task, timeout, status, run
+    count, runtime and level. No kwargs, output or hooks yet.
+    """
+    coroutine = _lookup(TaskRegistry, uuid, "coroutine", saved.task)
+    node = Node(coroutine=coroutine, uuid=uuid, timeout=saved.timeout)
+    status = NodeStatus(saved.status)
+    if status is NodeStatus.RUNNING:
+        status = NodeStatus.READY  # ? REASON: a running node runs again from its start
+    node.status = status
+    node.runs = saved.runs
+    node.metadata = Metadata(runtime=saved.runtime, level=saved.level)
+    if status is NodeStatus.DONE:
+        node._event.set()
+    return node
+
+
+def _fill_node(
+    node: Node, saved: NodeState, nodes: dict[str, Node], codec: Codec | None
+) -> None:
+    """
+    Pass 2 of `restore()`: decodes the kwargs, the output and the hooks of
+    `node`, in that order. Every node in `nodes` already exists.
+    """
+    uuid = node.uuid
+    node.kwargs = _restore_value(uuid, "kwargs", saved.kwargs, nodes, codec)
+    output = _restore_value(uuid, "output", saved.output, nodes, codec)
+    if inspect.isasyncgenfunction(node.coroutine):
+        node._aggregated_output = output
+        node._output = output[-1] if output else None
+    else:
+        node._output = output
+    for slot in _NODE_HOOK_SLOTS:
+        hook = _restore_hook(uuid, slot, getattr(saved, slot), nodes, codec)
+        setattr(node, slot, hook)
+
+
+def _wire_edge(edge: EdgeState, nodes: dict[str, Node], codec: Codec | None) -> None:
+    """
+    Adds one saved edge directly, as `connect()` would leave it, but runs no
+    hook, changes no level and checks no forward parameter.
+    """
+    parent = nodes[edge.parent]
+    child = nodes[edge.child]
+    hook = None
+    if edge.forward is not None:
+        slot = f"on_before_forward[{edge.child!r}]"
+        hook = _restore_hook(edge.parent, slot, edge.on_before_forward, nodes, codec)
+    parent.children.append(child)
+    child._add_event(parent._event)
+    if edge.forward is not None:
+        parent._forward_map[child.uuid] = (edge.forward, hook)
 
 
 class TreeExecutor(Generic[N]):
@@ -383,6 +469,64 @@ class TreeExecutor(Generic[N]):
             errors=errors,
             events=self.events,
         )
+
+    @classmethod
+    def restore(
+        cls,
+        state: RunState,
+        *,
+        codec: Codec | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> "TreeExecutor":
+        """
+        Builds a new executor that holds the run saved in `state`: the same
+        nodes, edges, forward targets, hooks, errors, event log and status.
+        Runs no node and no hook, never calls the clock, and changes neither
+        `state` nor the registries. The new executor shares no mutable object
+        with `state`.
+
+        Task and hook names are looked up in `TaskRegistry` and
+        `HookRegistry`. `codec` decodes `{"$codec": ...}` values; it is not
+        stored. `clock` becomes the new executor's clock. A node saved as
+        `running` is restored as `ready`. Each saved error becomes a
+        `RestoredError`.
+
+        Raises:
+            ValueError: a root or an edge end is not in `state.nodes`.
+            UnregisteredTaskError: a task or hook name is not registered.
+            UnserializableValueError: a value cannot be decoded; `node` and
+                `slot` say where it is.
+        """
+        nodes: dict[str, Node] = {}
+        for uuid, saved in state.nodes.items():
+            nodes[uuid] = _create_node(uuid, saved)
+        for uuid, saved in state.nodes.items():
+            _fill_node(nodes[uuid], saved, nodes, codec)
+        for edge in state.edges:
+            _wire_edge(edge, nodes, codec)
+        executor = cls(
+            uuid=state.run_id,
+            description=state.description,
+            roots=[nodes[uuid] for uuid in state.roots],
+            clock=clock,
+        )
+        executor._status = RunStatus(state.status)
+        for saved_error in state.errors:
+            error = RestoredError(
+                saved_error.message,
+                error_type=saved_error.type,
+                traceback=saved_error.traceback,
+            )
+            executor._errors.append(error)
+            if saved_error.node is not None:
+                executor._error_nodes.append((error, saved_error.node))
+        executor._events = [
+            replace(event, data=copy.deepcopy(event.data)) for event in state.events
+        ]
+        executor._terminal_logged = any(
+            event.type in _TERMINAL_EVENTS for event in executor._events
+        )
+        return executor
 
     def __branch_depth_first_search(
         self, node: Node, expression: str = "", leaf_nodes: list[Node] | None = None
