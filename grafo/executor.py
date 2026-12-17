@@ -382,7 +382,7 @@ def _pending_lambda_error(
         f"node(s) {names} before they finished, so it cannot be rebuilt from a "
         f"save taken before then. Forward the value with "
         f"connect(..., forward=...), use the exact form "
-        f"`lambda: other.output`, or restore a save taken after {names} finished.",
+        f"lambda: other.output, or restore a save taken after {names} finished.",
         path=path,
         node=uuid,
         slot=slot,

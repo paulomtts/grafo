@@ -146,7 +146,7 @@ PENDING_B = (
     "Cannot restore node 'b', kwargs: the lambda at $['value'] read node(s) 'a' "
     "before they finished, so it cannot be rebuilt from a save taken before "
     "then. Forward the value with connect(..., forward=...), use the exact form "
-    "`lambda: other.output`, or restore a save taken after 'a' finished."
+    "lambda: other.output, or restore a save taken after 'a' finished."
 )
 
 
