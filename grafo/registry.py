@@ -7,7 +7,7 @@ name and find the function again from that name.
 
 import types
 from collections.abc import Callable
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar, overload
 
 from .errors import UnregisteredTaskError
 
@@ -174,6 +174,17 @@ def _decorator(registry: type[_BaseRegistry], arg: Any) -> Any:
     )
 
 
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+@overload
+def task(arg: F) -> F: ...
+
+
+@overload
+def task(arg: str | None = None) -> Callable[[F], F]: ...
+
+
 def task(arg: Any = None) -> Any:
     """
     Register a node coroutine in `TaskRegistry` and return it unchanged.
@@ -181,6 +192,14 @@ def task(arg: Any = None) -> Any:
     Forms: `@task` (name is `fn.__name__`), `@task("name")`, `@task()`.
     """
     return _decorator(TaskRegistry, arg)
+
+
+@overload
+def hook(arg: F) -> F: ...
+
+
+@overload
+def hook(arg: str | None = None) -> Callable[[F], F]: ...
 
 
 def hook(arg: Any = None) -> Any:

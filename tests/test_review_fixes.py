@@ -733,3 +733,43 @@ def test_f12_standalone_from_dict_names_the_missing_key():
         NodeState.from_dict({"task": "t", "status": "done", "level": 0})
     with pytest.raises(ValueError, match="event is missing key 'seq'"):
         Event.from_dict({"at": "2026-01-01T00:00:00Z", "type": "x"})
+
+
+# --- F14: typing support ---
+
+
+def test_f14_package_ships_a_py_typed_marker():
+    from importlib.resources import files
+
+    assert files("grafo").joinpath("py.typed").is_file()
+
+
+@pytest.mark.skipif(
+    not hasattr(__import__("typing"), "get_overloads"),
+    reason="typing.get_overloads needs Python 3.11",
+)
+def test_f14_task_and_hook_decorators_have_typed_overloads():
+    import typing
+
+    import grafo
+
+    for decorator in (grafo.task, grafo.hook):
+        assert len(typing.get_overloads(decorator)) == 2
+
+
+@pytest.mark.asyncio
+async def test_f15_pause_from_on_checkpoint_still_fails_the_run():
+    async def step():
+        return 1
+
+    async def save(state: RunState) -> None:
+        raise Pause()
+
+    TaskRegistry.register("step", step)
+    executor = TreeExecutor(roots=[Node(step, uuid="s", timeout=5)], on_checkpoint=save)
+
+    await executor.run()
+
+    assert executor.status is RunStatus.FAILED
+    assert isinstance(executor.errors[0], RuntimeError)
+    assert isinstance(executor.errors[0].__cause__, Pause)

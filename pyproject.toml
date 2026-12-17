@@ -40,3 +40,6 @@ docs = [
 where = ["."]
 include = ["grafo*"]
 exclude = ["site*", "tests*"]
+
+[tool.setuptools.package-data]
+grafo = ["py.typed"]

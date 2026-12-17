@@ -410,7 +410,7 @@ def _create_node(uuid: str, saved: NodeState) -> Node:
     count, runtime and level. No kwargs, output or hooks yet.
     """
     coroutine = _lookup(TaskRegistry, uuid, "coroutine", saved.task)
-    node = Node(coroutine=coroutine, uuid=uuid, timeout=saved.timeout)
+    node: Node[Any] = Node(coroutine=coroutine, uuid=uuid, timeout=saved.timeout)
     status = NodeStatus(saved.status)
     if status is NodeStatus.RUNNING:
         status = NodeStatus.READY  # ? REASON: a running node runs again from its start
@@ -603,16 +603,17 @@ class TreeExecutor(Generic[N]):
         self._on_checkpoint = on_checkpoint
         self._codec = codec
 
-        self._workers = []
+        self._workers: list[asyncio.Task[None]] = []
         self._busy = 0  # ? REASON: workers currently inside node.run(), never removable
-        self._output: list[Node[N]] = []
-        self._errors = []
+        self._output: list[Node[N] | Chunk[N]] = []
+        self._errors: list[Exception] = []
         # ? REASON: (error, uuid of the node whose run raised it), so snapshot()
         # can name the node of each error in `errors`.
         self._error_nodes: list[tuple[Exception, str]] = []
 
-        self._queue = asyncio.Queue()
-        self._enqueued_nodes = set()  # ? REASON: avoid duplicate nodes being enqueued
+        self._queue: asyncio.Queue[Node | None] = asyncio.Queue()
+        # ? REASON: avoid duplicate nodes being enqueued
+        self._enqueued_nodes: set[Node] = set()
         self._lock = asyncio.Lock()
         self._stop: asyncio.Event = asyncio.Event()
         # ? REASON: stop sentinels already queued. Once any are queued the pool
@@ -864,7 +865,7 @@ class TreeExecutor(Generic[N]):
         codec: Codec | None = None,
         clock: Callable[[], datetime] | None = None,
         on_checkpoint: Callable[[RunState], Awaitable[Any]] | None = None,
-    ) -> "TreeExecutor":
+    ) -> "TreeExecutor[Any]":
         """
         Builds a new executor that holds the run saved in `state`: the same
         nodes, edges, forward targets, hooks, errors, event log and status.
@@ -1112,7 +1113,7 @@ class TreeExecutor(Generic[N]):
         CREATED -> RUNNING, and appends `run_started` stamped `at`. A run
         stopped before it started stays CANCELLED and appends nothing.
         """
-        if self._status is RunStatus.CREATED:
+        if self._status is RunStatus.CREATED and at is not None:
             self._status = RunStatus.RUNNING
             self.__append(at, "run_started")
 
@@ -1155,15 +1156,21 @@ class TreeExecutor(Generic[N]):
 
         Any Exception (from the hook, from `snapshot()`, or because the hook
         returned something not awaitable) is recorded in `errors` with no
-        node, logged, and stops the tree like a node error. Returns False
-        when the call failed, True otherwise.
+        node, logged, and stops the tree like a node error. A `Pause` raised
+        by the hook cannot pause the run; it is recorded as a RuntimeError.
+        Returns False when the call failed, True otherwise.
         """
         if self._on_checkpoint is None:
             return True
         async with self._checkpoint_lock:
             try:
-                await self._on_checkpoint(self.snapshot())
-            except (Exception, Pause) as e:  # noqa: BLE001 - a failing save stops the tree like a node error; Pause is a BaseException
+                try:
+                    await self._on_checkpoint(self.snapshot())
+                except Pause as pause:  # ? REASON: Pause is a BaseException
+                    raise RuntimeError(
+                        "on_checkpoint raised Pause; a checkpoint cannot pause the run."
+                    ) from pause
+            except Exception as e:  # noqa: BLE001 - a failing save stops the tree like a node error
                 self._errors.append(e)
                 logger.error(f"Checkpoint failed: {e}", exc_info=True)
                 self._stop.set()
