@@ -38,7 +38,8 @@ markdown_extensions:
   - pymdownx.highlight:
       anchor_linenums: true
   - pymdownx.inlinehilite
-  - pymdownx.snippets
+  - pymdownx.snippets:
+      check_paths: true
   - pymdownx.tabbed:
       alternate_style: true
   - pymdownx.tasklist:
@@ -75,6 +76,7 @@ nav:
     - Type Validation: user-guide/type-validation.md
     - Event Callbacks: user-guide/event-callbacks.md
     - Error Handling: user-guide/error-handling.md
+    - Pause and Resume: user-guide/pause-and-resume.md
   - API Reference:
     - Node: api-reference/node.md
     - TreeExecutor: api-reference/executor.md
