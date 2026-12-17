@@ -23,7 +23,8 @@ TreeExecutor(
     *,
     uuid: str,
     description: Optional[str] = None,
-    roots: Optional[list[Node]] = None
+    roots: Optional[list[Node]] = None,
+    clock: Optional[Callable[[], datetime]] = None,
 )
 ```
 
@@ -34,6 +35,7 @@ TreeExecutor(
 | `uuid` | `str` | Required | Unique identifier for the executor |
 | `description` | `Optional[str]` | `None` | Optional description of the tree |
 | `roots` | `Optional[list[Node]]` | `None` | List of root nodes to start execution from |
+| `clock` | `Optional[Callable[[], datetime]]` | `None` | Source of wall-clock time, called with no arguments. `None` uses `datetime.now(timezone.utc)`. It must return a timezone-aware `datetime`, which the executor converts to UTC; a naive one raises `ValueError` and a non-`datetime` raises `TypeError` when time is read. The event log (`events`) stamps each event with it: one call per event, and no other call. |
 
 ### Example
 
@@ -104,6 +106,92 @@ if executor.errors:
     print("Errors occurred:")
     for error in executor.errors:
         print(f"  - {error}")
+```
+
+### status
+
+```python
+@property
+def status(self) -> RunStatus:
+    """Where the run is. Read-only; reading it never changes state."""
+```
+
+`RunStatus` is a `str` enum, importable as `from grafo import RunStatus`:
+
+| Member | Value | Meaning |
+|---|---|---|
+| `CREATED` | `"created"` | The executor exists and no run has started. |
+| `RUNNING` | `"running"` | `run()` or `yielding()` is running nodes. |
+| `PAUSING` | `"pausing"` | Reserved for a later release. Not set yet. |
+| `PAUSED` | `"paused"` | Reserved for a later release. Not set yet. |
+| `COMPLETED` | `"completed"` | The run ended with no node error and no user `stop_tree()` call. |
+| `FAILED` | `"failed"` | The run ended and at least one node raised (`executor.errors` is not empty). |
+| `CANCELLED` | `"cancelled"` | The user called `stop_tree()` before the run ended, and no node raised. |
+
+Rules:
+
+- `status` is `RUNNING` from before the first node starts until the run ends. A node coroutine that reads it sees `RUNNING`. For `yielding()`, this starts on the first iteration, not when `yielding()` is called.
+- The terminal status is set before `run()` returns, and before `yielding()` stops after its last item.
+- A node that is never reached (for example, a hook disconnected one of its parents) does not change the outcome: the run still ends `COMPLETED`.
+- A user `stop_tree()` call sets `CANCELLED` at once. If a node that was still running then raises, the run ends `FAILED`: an error always wins over a cancel.
+- A terminal status (`COMPLETED`, `FAILED`, `CANCELLED`) never changes again.
+- `RunStatus.COMPLETED == "completed"`, and `json.dumps(executor.status)` gives `'"completed"'`. Use `executor.status.value` for the plain string. Do not use `f"{executor.status}"`: its output differs between Python versions.
+
+**Example:**
+```python
+from grafo import RunStatus
+
+await executor.run()
+
+if executor.status is RunStatus.FAILED:
+    print(f"{len(executor.errors)} node(s) failed")
+```
+
+### events
+
+```python
+@property
+def events(self) -> list[Event]:
+    """The run's event log, oldest first. Read-only."""
+```
+
+`Event` is a frozen dataclass, importable as `from grafo import Event`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `seq` | `int` | Position in the log: 1 for the first event, then 2, 3, ... with no gap. |
+| `at` | `datetime` | Aware UTC time from the executor's `clock` when the event was appended. |
+| `type` | `str` | The event type (below). |
+| `node` | `str \| None` | The node's `uuid` for node events; `None` for run events. |
+| `data` | `dict \| None` | Extra fields for the type; `None` when the type has none. |
+
+Event types:
+
+| `type` | `node` | `data` | Appended when |
+|---|---|---|---|
+| `"run_started"` | `None` | `None` | The run starts (`CREATED` -> `RUNNING`). For `yielding()`, on the first iteration. |
+| `"node_started"` | uuid | `None` | A worker starts a node. Once per run of the node, so a node re-run in a cycle gets one per run. |
+| `"node_finished"` | uuid | `{"runtime": float}` | The node's run, including its `on_after_run` hook, returned. `runtime` is this run's seconds (`node.metadata.runtime`). |
+| `"node_failed"` | uuid | `{"type": str, "message": str}` | The node's run raised: `type` is the exception class name, `message` is `str(exception)`. |
+| `"completed"` / `"failed"` / `"cancelled"` | `None` | `None` | The run ended; the type is `executor.status.value`. |
+
+Rules:
+
+- The log is append-only. Each read returns a new list (and new `data` dicts), so changing it does not change the log. Reading it never calls the clock.
+- `run_started` is first and the terminal event is last. There is at most one terminal event per executor, and nothing is appended after it: `stop_tree()` after the end, or a second `run()`, appends nothing.
+- `stop_tree()` appends nothing by itself; `cancelled` is appended when the run ends. If a running node then raises, the log ends `node_failed`, `failed`, with no `cancelled`.
+- `stop_tree()` before `run()`: no `run_started` and no node runs, so the log is exactly `[cancelled]`.
+- For each node run, `node_started` comes before its `node_finished` or `node_failed`. A child's `node_started` comes after its parent's `node_finished`. Nodes that run at the same time can interleave in any order.
+- A `yielding()` consumer that stops iterating early gets no terminal event, as for `status`.
+- `at` is never sorted or adjusted: a clock that goes backwards gives decreasing `at` values, and `seq` still increases.
+- A clock that raises (or returns a naive or non-`datetime` value) when the run starts: the error propagates out of `run()` (or the first iteration of `yielding()`) and nothing changes: `status` stays `CREATED`, `events` stays empty, no node runs. Later in the run: the error is added to `executor.errors`, the tree stops as for a node failure, the event is still appended with the previous event's `at`, and the run ends `failed`.
+
+**Example:**
+```python
+await executor.run()
+
+for event in executor.events:
+    print(event.seq, event.at.isoformat(), event.type, event.node or "")
 ```
 
 ## Methods
@@ -213,9 +301,12 @@ async def stop_tree(self) -> None:
     """
     Gracefully stop tree execution.
 
-    Signals workers to stop processing new nodes.
+    Signals workers to stop processing new nodes. Running nodes finish;
+    no new node starts.
     """
 ```
+
+Calling `stop_tree()` yourself sets `executor.status` to `RunStatus.CANCELLED` at once, if the run has not ended yet (`CREATED` or `RUNNING`). If a node that was still running raises after that, the run ends `FAILED`. A call after the run has ended does not change `status`. If you call `stop_tree()` before `run()`, the later `run()` runs no node and returns `[]`, and `status` stays `CANCELLED`.
 
 **Example:**
 ```python
@@ -232,6 +323,8 @@ async def run_with_timeout():
         print("Execution timed out, stopping...")
         await executor.stop_tree()
 ```
+
+After `stop_tree()` returns in this example, `executor.status` is `RunStatus.CANCELLED`, even though `run()` never reached its end.
 
 ## Execution Behavior
 

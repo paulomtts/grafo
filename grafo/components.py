@@ -26,6 +26,8 @@ from grafo.errors import (
     SafeExecutionError,
 )
 
+from .state import NodeStatus
+
 
 def safe_execution(func: Callable[..., Any]) -> Callable[..., Any]:
     """
@@ -55,7 +57,7 @@ class Node(Generic[N]):
     :param kwargs: Optional; the keyword arguments to pass to the coroutine.
     :param uuid: The unique identifier of the node.
     :param metadata: Optional; a dict containing at least "name" and "description" for the node.
-    :param timeout: Optional; the timeout for the node. If not provided, a warning will be logged.
+    :param timeout: Optional; the timeout in seconds for the node's coroutine. Defaults to 60.0. If None, no timeout is applied and a warning is logged.
 
     Additionally, the following optional event callback parameters can be provided as a tuple:
       (callback, fixed_kwargs)
@@ -66,7 +68,11 @@ class Node(Generic[N]):
     :param on_before_run: Optional; a tuple (callback, fixed_kwargs) triggered before the node's coroutine is executed via `run()`.
     :param on_after_run: Optional; a tuple (callback, fixed_kwargs) triggered after the node's coroutine is executed via `run()`.
 
-    **Important:** All coroutines and callbacks are automatically called with the node instance (self) as the first (positional) argument.
+    **Important:** The coroutine and the event callbacks (`on_connect`, `on_disconnect`, `on_before_run`,
+    `on_after_run`) are called with keyword arguments only: the coroutine with the node's `kwargs`, each
+    callback with its `fixed_kwargs`. The node instance is not passed to them. The exception is an
+    `on_before_forward` callback given to `connect()`: it receives the forwarded value as its first
+    positional argument (or as the keyword-only argument `forward_data`).
     """
 
     AUTO = _AUTO_FORWARD_SENTINEL
@@ -87,6 +93,8 @@ class Node(Generic[N]):
         self.kwargs: dict[str, Any] = kwargs or {}
         self.metadata: Metadata = Metadata(runtime=0, level=0)
         self.children: list[Node] = []
+        self.status: NodeStatus = NodeStatus.PENDING
+        self.runs: int = 0
 
         # * Output
         self._output: N | None = None
@@ -112,7 +120,7 @@ class Node(Generic[N]):
         ] = {}
         if not timeout:
             logger.warning(
-                "Node %s was given no timeout. Defaulting to 60 seconds to avoid running indefinitely.",
+                "Node %s was given no timeout. No timeout will be applied, so it may run indefinitely.",
                 self.uuid,
             )
 
@@ -122,7 +130,7 @@ class Node(Generic[N]):
     def __setattr__(self, name: str, value: Any) -> None:
         # ? REASON: check if _is_running exists to avoid interfering during __init__
         if (
-            name not in ["_level", "_is_running", "_output"]
+            name not in ["_level", "_is_running", "_output", "status", "runs"]
             and hasattr(self, "_is_running")
             and self._is_running
         ):
@@ -368,7 +376,7 @@ class Node(Generic[N]):
         Asynchronously runs the coroutine of in this node.
         """
         try:
-            start_time = time.time()
+            start_time = time.perf_counter()
             self._is_running = True
             runtime_kwargs = self._eval_kwargs(self.kwargs)
             result = await self._run_coroutine_with_timeout(runtime_kwargs)
@@ -377,7 +385,7 @@ class Node(Generic[N]):
             self._event.set()
         finally:
             self._is_running = False
-            end_time = time.time()
+            end_time = time.perf_counter()
             self.metadata = Metadata(
                 runtime=end_time - start_time, level=self.metadata.level
             )
@@ -388,7 +396,7 @@ class Node(Generic[N]):
         Asynchronously runs the coroutine of in this node.
         """
         try:
-            start_time = time.time()
+            start_time = time.perf_counter()
             self._is_running = True
             runtime_kwargs = self._eval_kwargs(self.kwargs)
             deadline = (
@@ -439,7 +447,7 @@ class Node(Generic[N]):
             self._event.set()
         finally:
             self._is_running = False
-            end_time = time.time()
+            end_time = time.perf_counter()
             self.metadata = Metadata(
                 runtime=end_time - start_time, level=self.metadata.level
             )
