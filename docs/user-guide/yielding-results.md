@@ -51,6 +51,8 @@ async for item in executor.yielding():
     pass
 ```
 
+`yielding()` does not take items out of the run's results: after the loop, `executor.results` still holds every item it yielded.
+
 !!! info "Mixing Yielding and Regular Nodes"
     You can build trees where some nodes use `yield` (producing intermediate chunks) while others return a value normally. When you run the tree with `.yielding()`, you’ll receive each yielded result from generator-nodes *as soon as it’s available*, as well as each regular node’s result when it completes.  
 

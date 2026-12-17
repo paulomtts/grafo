@@ -563,7 +563,7 @@ asyncio.run(main())
 
 ### Recover from a crash
 
-If the process dies while the run is `running`, nothing calls `pause()`. To recover, restore the last state you saved during the run. Such a **crash save** has status `running`. `resume()` accepts it **once**: the nodes that were running when it was saved run again from their start, and the nodes that had finished do not.
+If the process dies while the run is `running`, nothing calls `pause()`. To recover, restore the last state you saved during the run. Such a **crash save** has status `running`. `resume()` accepts it **once**: the nodes that were running when it was saved run again from their start, and the nodes that had finished do not. The results it returns include the restored ones (here `extract`), see [Results of the whole run](#results-of-the-whole-run).
 
 ```python
 import asyncio
@@ -600,6 +600,70 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+## Results of the Whole Run
+
+The executor keeps **one list of results for the whole run** and never empties it. A normal node adds itself to the list each time it finishes. A yielding node adds one `Chunk` for each item it yields, also when it later fails or raises `Pause`. A node that fails or raises `Pause` adds nothing more.
+
+- `run()` and `resume()` return a copy of the whole list. `resume()` returns the results from before the pause or failure, then the new ones.
+- `yielding()` yields from the same list and does not take items out. A new `yielding()` call starts from the first result.
+- `ex.results` returns a copy of the whole list at any time. Changing the copy does not change the executor's list. The `Node` and `Chunk` objects in it are not copied.
+- After `TreeExecutor.restore()`, the list is rebuilt from the saved event log, so `ex.results` and the next `resume()` include the results from before the save.
+
+```python
+import asyncio
+
+import grafo
+from grafo import Node, Pause, TreeExecutor
+
+APPROVED = {"ok": False}
+
+
+@grafo.task("whole_run_step")
+async def whole_run_step(name: str) -> str:
+    return name
+
+
+@grafo.task("whole_run_gate")
+async def whole_run_gate() -> str:
+    if not APPROVED["ok"]:
+        raise Pause()
+    return "gate"
+
+
+async def main() -> None:
+    first = Node(whole_run_step, kwargs={"name": "first"}, uuid="first")
+    gate = Node(whole_run_gate, uuid="gate")
+    await first.connect(gate)
+    ex = TreeExecutor(roots=[first])
+
+    results = await ex.run()
+    print([node.uuid for node in results])  # -> ['first']
+
+    restored = TreeExecutor.restore(ex.snapshot())
+    print([node.uuid for node in restored.results])  # -> ['first']
+
+    APPROVED["ok"] = True
+    results = await restored.resume()
+    print([node.uuid for node in results])  # -> ['first', 'gate']
+    print([node.uuid for node in restored.results])  # -> ['first', 'gate']
+
+
+asyncio.run(main())
+```
+
+### What `restore()` can rebuild
+
+A saved run keeps only the **last** run of each node: its last output, and for a yielding node, the items of its last run. `restore()` walks the event log in order and adds:
+
+- for a normal node, the restored `Node` at each `node_finished` event;
+- for a yielding node, one `Chunk` per item of its last run, at the event that ended that run (`node_finished`, `node_failed`, or the `pause_requested` event of its `Pause`).
+
+So the rebuilt list matches the live list, except here:
+
+- A normal node that ran more than once (for example in a cycle) appears once per `node_finished` event, as the same `Node` showing its latest output. A live list does the same: it holds the same `Node` object once per run.
+- A yielding node that ran more than once: only the chunks of its last run come back. The chunks of its earlier runs (for example a run that failed after some items) are lost.
+- The chunks of a yielding node go in one block at the event that ended its run, so their order next to other nodes' results made at the same time can differ from the live list. When no event ended that run (a crash save, or a `Pause` raised while the run was already pausing), they go at the end of the list.
 
 ## Save Automatically with `on_checkpoint`
 

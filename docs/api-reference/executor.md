@@ -195,40 +195,54 @@ for event in executor.events:
     print(event.seq, event.at.isoformat(), event.type, event.node or "")
 ```
 
+### results
+
+```python
+@property
+def results(self) -> list[Node | Chunk]:
+    """Every result of the whole run, oldest first. Read-only."""
+```
+
+The executor keeps one list of results for the whole run and never empties it:
+
+- A normal node adds its `Node` each time it finishes. A node that fails or raises `Pause` adds nothing.
+- A yielding node adds one `Chunk` per item it yields, also when it later fails or raises `Pause`.
+- `run()`, `resume()` and `yielding()` add to the same list. `run()` and `resume()` return a copy of all of it, so `resume()` also returns the results from before the pause or failure.
+- Each read returns a new list, so changing it does not change the executor's list. The `Node` and `Chunk` objects in it are not copied.
+- After `TreeExecutor.restore()`, the list is rebuilt from the saved event log. The saved state keeps only the last run of each node, so the chunks of a yielding node's earlier runs are lost. See [Results of the whole run](../user-guide/pause-and-resume.md#results-of-the-whole-run).
+
+**Example:**
+```python
+await executor.run()
+
+for item in executor.results:
+    print(item.uuid)
+```
+
 ## Methods
 
 ### run
 
 ```python
-async def run(self) -> tuple[list[Node], list[Chunk]]:
+async def run(self) -> list[Node | Chunk]:
     """
-    Execute the entire tree and return all results.
-
-    Waits for all nodes to complete before returning.
-
-    Returns:
-        Tuple of (completed_nodes, all_chunks)
-        - completed_nodes: List of all executed nodes
-        - all_chunks: List of all chunks from yielding nodes
-
-    Raises:
-        Exceptions from node execution propagate normally
+    Execute the tree and return a copy of every result of the run.
     """
 ```
+
+It waits for all nodes to complete. The list holds the `Node` of each normal node that finished and one `Chunk` per item a yielding node yielded, in the order they were made. It is a new list with the same items as `results`.
 
 **Example:**
 ```python
 executor = TreeExecutor(uuid="Tree", roots=[root])
 
-# Execute and get results
-nodes, chunks = await executor.run()
+results = await executor.run()
 
-print(f"Executed {len(nodes)} nodes")
-print(f"Collected {len(chunks)} chunks")
-
-# Access individual node outputs
-for node in nodes:
-    print(f"{node.uuid}: {node.output}")
+for item in results:
+    if isinstance(item, Chunk):
+        print(f"[{item.uuid}] chunk: {item.output}")
+    else:
+        print(f"{item.uuid}: {item.output}")
 ```
 
 ### yielding
@@ -261,6 +275,8 @@ async for item in executor.yielding(latency=0.1):
     elif isinstance(item, Node):
         print(f"Node {item.uuid} completed: {item.output}")
 ```
+
+`yielding()` reads the run's results list from its start and does not take items out, so `results` still holds every item afterwards. A new `yielding()` call yields the whole list so far, then new items. It ends when the run stops, fails or pauses.
 
 **Latency Parameter:**
 
@@ -431,10 +447,13 @@ Nodes execute according to these rules:
 ```python
 results = await executor.run()
 
-# results: List[Node]
-# - All executed nodes from the tree
+# results: list[Node | Chunk], a copy of executor.results
+# - The Node of each normal node run that finished
+# - One Chunk per item a yielding node yielded
 # - Access node.output for results
 # - Access node.metadata for execution info
+# resume() returns the same kind of list for the whole run, including the
+# results from before the pause or failure.
 ```
 
 ### yielding() Yield Values

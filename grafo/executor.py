@@ -732,6 +732,8 @@ class TreeExecutor(Generic[N]):
 
         self._workers: list[asyncio.Task[None]] = []
         self._busy = 0  # ? REASON: workers currently inside node.run(), never removable
+        # ? REASON: every result of the whole run. run(), resume() and
+        # yielding() add to it and never empty it; they hand out copies.
         self._output: list[Node[N] | Chunk[N]] = []
         self._errors: list[Exception] = []
         # ? REASON: (error, uuid of the node whose run raised it), so snapshot()
@@ -1489,8 +1491,11 @@ class TreeExecutor(Generic[N]):
             )
 
     async def run(self) -> list[Node[N] | Chunk[N]]:
-        """C = TypeVar("C")
-        Runs the tree with the specified number of workers.
+        """
+        Runs the tree with the specified number of workers and returns a new
+        list with every result of the whole run (the same as `results`): the
+        Node of each normal node run that finished and one `Chunk` per item
+        a yielding node yielded, oldest first.
 
         Raises:
             RunStatusError: the status is PAUSED, PAUSING or RUNNING (for
@@ -1538,8 +1543,9 @@ class TreeExecutor(Generic[N]):
         """
         Runs a FAILED or PAUSED run again from where it stopped, on this
         executor or on one built by `restore()`, and returns a new list with
-        every result of the whole run: the results from before the pause or
-        failure, then the results of this call. After a crash, an executor that `restore()` built from a
+        every result of the whole run (the same as `results`): the results
+        from before the pause or failure, then the results of this call.
+        After a crash, an executor that `restore()` built from a
         state saved while the run was `running` (for example by
         `on_checkpoint`) can be resumed once too.
 
@@ -1639,6 +1645,11 @@ class TreeExecutor(Generic[N]):
     ) -> AsyncGenerator[Node[N] | Chunk[N], None]:
         """
         Runs the tree with the specified number of workers and yields results as they are set.
+
+        Reads the run's results list from its start and never takes items
+        out, so `results` still holds every item afterwards. A new
+        `yielding()` call yields the whole list so far, then new items. It
+        ends when the run stops, fails or pauses, after the remaining items.
 
         Raises:
             RunStatusError: the status is PAUSED, PAUSING or RUNNING; call
