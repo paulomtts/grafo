@@ -24,7 +24,7 @@ which imports `grafo._internal`); import it by its full path.
 import inspect
 import math
 import types
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, Protocol
 
 from grafo.components import Node, track_output_reads
@@ -100,23 +100,64 @@ def _is_reserved_marker(value: dict[Any, Any]) -> bool:
     return len(value) == 1 and next(iter(value)) in _RESERVED_KEYS
 
 
+class SaveScope:
+    """
+    What one save knows about the tree. `in_tree(node)`: the node is
+    reached from the roots through `children`, so the save stores it.
+    `pending(node)`: the node's output is not final, because it is not done.
+    With `roots=None` every node counts as in the tree.
+    """
+
+    def __init__(self, roots: Iterable[Node] | None) -> None:
+        self._tree: set[Node] | None = None
+        if roots is not None:
+            self._tree = set()
+            queue = list(roots)
+            while queue:
+                node = queue.pop()
+                if node not in self._tree:
+                    self._tree.add(node)
+                    queue.extend(node.children)
+
+    def in_tree(self, node: Node) -> bool:
+        return self._tree is None or node in self._tree
+
+    def pending(self, node: Node) -> bool:
+        return node.status is not NodeStatus.DONE
+
+
+class _Context:
+    """What the encoding functions pass down: the `found` list and the scope."""
+
+    __slots__ = ("found", "scope")
+
+    def __init__(self, found: list[Node] | None, scope: SaveScope) -> None:
+        self.found = found
+        self.scope = scope
+
+
 def encode(
     value: Any,
     *,
     codec: Codec | None = None,
     found: list[Node] | None = None,
+    scope: "SaveScope | None" = None,
 ) -> Any:
     """
     Return a JSON-safe copy of `value`.
 
     If `found` is a list, each `Node` met while encoding (also one a lambda
-    returns, or the node of an `{"$output_of": uuid}` reference) is appended
-    to it, in the order it is met.
+    returns) is appended to it, in the order it is met.
+
+    `scope` tells which nodes are in the saved tree and whose output is not
+    final; without it, every node counts as in the tree and a node's output
+    is final once it is done.
 
     :raises UnserializableValueError: if a value cannot be encoded; `err.path`
         names its position, starting at `$`.
     """
-    return _encode(value, _ROOT, codec, set(), found)
+    ctx = _Context(found, scope or SaveScope(None))
+    return _encode(value, _ROOT, codec, set(), ctx)
 
 
 def _encode(
@@ -124,18 +165,18 @@ def _encode(
     path: str,
     codec: Codec | None,
     stack: set[int],
-    found: list[Node] | None,
+    ctx: "_Context",
 ) -> Any:
     if _is_plain_scalar(value):
         return value
     if isinstance(value, Node):
-        if found is not None:
-            found.append(value)
+        if ctx.found is not None:
+            ctx.found.append(value)
         return {NODE_KEY: value.uuid}
     if isinstance(value, PendingLambda):
         return {LAMBDA_KEY: {"reads": list(value.reads)}}
     if _is_lambda(value):
-        return _encode_lambda(value, path, codec, stack, found)
+        return _encode_lambda(value, path, codec, stack, ctx)
     if type(value) in (list, tuple, dict):
         if id(value) in stack:
             raise UnserializableValueError(
@@ -146,9 +187,9 @@ def _encode(
         stack.add(id(value))
         try:
             if type(value) is dict:
-                return _encode_dict(value, path, codec, stack, found)
+                return _encode_dict(value, path, codec, stack, ctx)
             return [
-                _encode(item, f"{path}[{index}]", codec, stack, found)
+                _encode(item, f"{path}[{index}]", codec, stack, ctx)
                 for index, item in enumerate(value)
             ]
         finally:
@@ -162,11 +203,10 @@ def _encode(
     return {CODEC_KEY: _encode_payload(value, path, codec)}
 
 
-def _unfinished(reads: list[tuple[Node, Any]]) -> list[str]:
-    """The sorted, unique uuids of the nodes in `reads` that are not done."""
-    return sorted(
-        {node.uuid for node, _ in reads if node.status is not NodeStatus.DONE}
-    )
+def _unfinished(reads: list[tuple[Node, Any]], scope: "SaveScope") -> list[str]:
+    """The sorted, unique uuids of the nodes in `reads` whose output is not
+    final (`scope.pending`)."""
+    return sorted({node.uuid for node, _ in reads if scope.pending(node)})
 
 
 def _encode_lambda(
@@ -174,15 +214,16 @@ def _encode_lambda(
     path: str,
     codec: Codec | None,
     stack: set[int],
-    found: list[Node] | None,
+    ctx: "_Context",
 ) -> Any:
     """Calls `fn` once, recording its output reads, and applies the rules in
     the module docstring."""
-    with track_output_reads() as reads:
+    scope = ctx.scope
+    with track_output_reads(scope.pending) as reads:
         try:
             result = fn()
         except (Exception, Pause) as exc:  # ? REASON: Pause is a BaseException
-            unfinished = _unfinished(reads)
+            unfinished = _unfinished(reads, scope)
             if unfinished:
                 return {LAMBDA_KEY: {"reads": unfinished}}
             raise UnserializableValueError(
@@ -191,11 +232,13 @@ def _encode_lambda(
                 path=path,
             ) from exc
     read_nodes = list(dict.fromkeys(node for node, _ in reads))
-    if len(read_nodes) == 1 and any(value is result for _, value in reads):
-        if found is not None:
-            found.append(read_nodes[0])
+    if (
+        len(read_nodes) == 1
+        and scope.in_tree(read_nodes[0])
+        and any(value is result for _, value in reads)
+    ):
         return {OUTPUT_OF_KEY: read_nodes[0].uuid}
-    unfinished = _unfinished(reads)
+    unfinished = _unfinished(reads, scope)
     if unfinished:
         return {LAMBDA_KEY: {"reads": unfinished}}
     if _is_lambda(result):
@@ -204,7 +247,7 @@ def _encode_lambda(
             f"type 'function' (another lambda), which is not called again.",
             path=path,
         )
-    return _encode(result, path, codec, stack, found)
+    return _encode(result, path, codec, stack, ctx)
 
 
 def _encode_dict(
@@ -212,7 +255,7 @@ def _encode_dict(
     path: str,
     codec: Codec | None,
     stack: set[int],
-    found: list[Node] | None,
+    ctx: "_Context",
 ) -> dict[str, Any]:
     for key in value:
         if type(key) is not str:
@@ -228,7 +271,7 @@ def _encode_dict(
             path=path,
         )
     return {
-        key: _encode(item, f"{path}[{key!r}]", codec, stack, found)
+        key: _encode(item, f"{path}[{key!r}]", codec, stack, ctx)
         for key, item in value.items()
     }
 

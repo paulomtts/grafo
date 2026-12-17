@@ -309,15 +309,14 @@ async def test_exact_aggregated_output_reference_of_a_yielding_node():
 
 
 @pytest.mark.asyncio
-async def test_a_node_read_only_through_an_output_reference_is_saved():
-    c = Node(c_task, uuid="c", timeout=5)  # not in the tree
+async def test_a_node_outside_the_tree_is_not_pulled_into_the_save():
+    c = Node(c_task, uuid="c", timeout=5)  # not in the tree, not done
     b = Node(b_task, uuid="b", timeout=5, kwargs={"value": lambda: c.output})
 
     state = TreeExecutor(roots=[b]).snapshot()
 
-    assert "c" in state.nodes
-    restored = restore(state)
-    assert node_of(restored, "b").kwargs["value"]() is None
+    assert "c" not in state.nodes
+    assert state.nodes["b"].kwargs == {"value": {"$lambda": {"reads": ["c"]}}}
 
 
 # --- hook kwargs and on_before_forward kwargs ---

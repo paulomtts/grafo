@@ -12,7 +12,13 @@ from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 from grafo._internal import Metadata, logger
-from grafo._internal.encoding import Codec, PendingLambda, decode, encode
+from grafo._internal.encoding import (
+    Codec,
+    PendingLambda,
+    SaveScope,
+    decode,
+    encode,
+)
 
 from .components import Chunk, Node
 from .errors import (
@@ -99,13 +105,14 @@ def _save_value(
     value: Any,
     codec: Codec | None,
     found: list[Node],
+    scope: SaveScope,
 ) -> Any:
     """
-    Encodes one value of node `uuid`. Appends each Node met to `found`.
-    Raises UnserializableValueError naming the node and the slot.
+    Encodes one value of node `uuid` in `scope`. Appends each Node met to
+    `found`. Raises UnserializableValueError naming the node and the slot.
     """
     try:
-        return encode(value, codec=codec, found=found)
+        return encode(value, codec=codec, found=found, scope=scope)
     except UnserializableValueError as exc:
         raise UnserializableValueError(
             f"Cannot save node {uuid!r}, {slot}: {exc}",
@@ -121,6 +128,7 @@ def _save_hook(
     prop: tuple[Callable[..., Any], dict[str, Any] | None] | None,
     codec: Codec | None,
     found: list[Node],
+    scope: SaveScope,
 ) -> HookState | None:
     """
     Saves one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or None.
@@ -133,7 +141,9 @@ def _save_hook(
         name = HookRegistry.name_of(callback)
     except UnregisteredTaskError as exc:
         raise _unregistered_hook_error(uuid, slot, callback) from exc
-    kwargs = _save_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found)
+    kwargs = _save_value(
+        uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, scope
+    )
     return HookState(hook=name, kwargs=kwargs)
 
 
@@ -146,7 +156,7 @@ def _runs_later(node: Node) -> bool:
 
 
 def _save_node(
-    node: Node, codec: Codec | None, found: list[Node]
+    node: Node, codec: Codec | None, found: list[Node], scope: SaveScope
 ) -> tuple[NodeState, list[EdgeState]]:
     """
     Saves one node and the edges to its children, slot by slot in the
@@ -158,10 +168,10 @@ def _save_node(
         task_name = TaskRegistry.name_of(node.coroutine)
     except UnregisteredTaskError as exc:
         raise _unregistered_task_error(uuid, node.coroutine) from exc
-    kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found)
-    saved_output = _save_value(uuid, "output", _output_of(node), codec, found)
+    kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found, scope)
+    saved_output = _save_value(uuid, "output", _output_of(node), codec, found, scope)
     hooks = {
-        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found)
+        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found, scope)
         for slot in _NODE_HOOK_SLOTS
     }
     edges = []
@@ -171,7 +181,7 @@ def _save_node(
         if child.uuid in node._forward_map:
             forward, prop = node._forward_map[child.uuid]
             slot = f"on_before_forward[{child.uuid!r}]"
-            on_before_forward = _save_hook(uuid, slot, prop, codec, found)
+            on_before_forward = _save_hook(uuid, slot, prop, codec, found, scope)
         edges.append(
             EdgeState(
                 parent=uuid,
@@ -204,13 +214,14 @@ def _check_value(
     codec: Codec | None,
     found: list[Node],
     problems: list[Exception],
+    scope: SaveScope,
 ) -> None:
     """
     `_save_value()` that appends its UnserializableValueError to `problems`
     instead of raising. Nodes met before a failing path stay in `found`.
     """
     try:
-        _save_value(uuid, slot, value, codec, found)
+        _save_value(uuid, slot, value, codec, found, scope)
     except UnserializableValueError as exc:
         problems.append(exc)
 
@@ -222,6 +233,7 @@ def _check_hook(
     codec: Codec | None,
     found: list[Node],
     problems: list[Exception],
+    scope: SaveScope,
 ) -> None:
     """
     Checks one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or
@@ -235,7 +247,9 @@ def _check_hook(
         HookRegistry.name_of(callback)
     except UnregisteredTaskError:
         problems.append(_unregistered_hook_error(uuid, slot, callback))
-    _check_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems)
+    _check_value(
+        uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems, scope
+    )
 
 
 def _check_forward(
@@ -280,6 +294,7 @@ def _check_node(
     found: list[Node],
     ran: set[str | None],
     problems: list[Exception],
+    scope: SaveScope,
 ) -> None:
     """
     Checks one node slot by slot, in the order `_save_node()` saves them,
@@ -291,17 +306,17 @@ def _check_node(
         TaskRegistry.name_of(node.coroutine)
     except UnregisteredTaskError:
         problems.append(_unregistered_task_error(uuid, node.coroutine))
-    _check_value(uuid, "kwargs", node.kwargs, codec, found, problems)
-    _check_value(uuid, "output", _output_of(node), codec, found, problems)
+    _check_value(uuid, "kwargs", node.kwargs, codec, found, problems, scope)
+    _check_value(uuid, "output", _output_of(node), codec, found, problems, scope)
     for slot in _NODE_HOOK_SLOTS:
-        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems)
+        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems, scope)
     for child in node.children:
         target = node._forward_map.get(child.uuid)
         if target is None:
             continue
         name, prop = target
         slot = f"on_before_forward[{child.uuid!r}]"
-        _check_hook(uuid, slot, prop, codec, found, problems)
+        _check_hook(uuid, slot, prop, codec, found, problems, scope)
         _check_forward(node, child, name, ran, problems)
 
 
@@ -815,6 +830,7 @@ class TreeExecutor(Generic[N]):
         nodes: dict[str, NodeState] = {}
         saved: dict[str, Node] = {}
         edges: list[EdgeState] = []
+        scope = SaveScope(self._roots)
         queue: deque[Node] = deque(self._roots)
         while queue:
             node = queue.popleft()
@@ -824,7 +840,7 @@ class TreeExecutor(Generic[N]):
                     raise _duplicate_uuid_error(node.uuid)
                 continue
             found: list[Node] = []
-            nodes[node.uuid], node_edges = _save_node(node, codec, found)
+            nodes[node.uuid], node_edges = _save_node(node, codec, found, scope)
             saved[node.uuid] = node
             edges.extend(node_edges)
             queue.extend(node.children)
@@ -877,6 +893,7 @@ class TreeExecutor(Generic[N]):
         ran = {event.node for event in self._events if event.type == "node_started"}
         seen: dict[str, Node] = {}
         reported: set[int] = set()  # ? REASON: each duplicate node reported once
+        scope = SaveScope(self._roots)
         queue: deque[Node] = deque(self._roots)
         while queue:
             node = queue.popleft()
@@ -888,7 +905,7 @@ class TreeExecutor(Generic[N]):
                 continue
             seen[node.uuid] = node
             found: list[Node] = []
-            _check_node(node, codec, found, ran, problems)
+            _check_node(node, codec, found, ran, problems, scope)
             queue.extend(node.children)
             queue.extend(found)
         if problems:

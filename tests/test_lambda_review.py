@@ -205,3 +205,37 @@ async def test_a_lambda_that_catches_the_tracking_error_is_still_a_marker():
     state = TreeExecutor(roots=[na]).snapshot()
 
     assert state.nodes["b"].kwargs == {"value": {"$lambda": {"reads": ["a"]}}}
+
+
+# --- R3: nodes outside the tree ---
+
+
+@pytest.mark.asyncio
+async def test_a_done_node_outside_the_tree_is_saved_by_value_not_pulled_in():
+    async def ext_task() -> dict[str, int]:  # deliberately unregistered
+        return {"cfg": 1}
+
+    ext = Node(ext_task, uuid="ext", timeout=5)
+    await TreeExecutor(roots=[ext]).run()
+    nb = Node(b_task, uuid="b", timeout=5, kwargs={"value": lambda: ext.output})
+    executor = TreeExecutor(roots=[nb])
+
+    state = executor.snapshot()
+
+    assert state.nodes["b"].kwargs == {"value": {"cfg": 1}}
+    assert list(state.nodes) == ["b"]
+    executor.validate()
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_node_outside_the_tree_is_a_marker():
+    ext = Node(a_task, uuid="ext", timeout=5)
+    nb = Node(b_task, uuid="b", timeout=5, kwargs={"value": lambda: ext.output})
+    executor = TreeExecutor(roots=[nb])
+
+    state = executor.snapshot()
+
+    assert state.nodes["b"].kwargs == {"value": {"$lambda": {"reads": ["ext"]}}}
+    assert list(state.nodes) == ["b"]
+    with pytest.raises(PendingLambdaError, match="read node\\(s\\) 'ext'"):
+        restore(state)
