@@ -626,7 +626,7 @@ def expected_output(code: str) -> list[str]:
 
 def test_guide_auto_register_files_run_in_two_processes(tmp_path: Path):
     files = guide_files()
-    assert set(files) == {"shop/__init__.py", "shop/jobs.py", "start.py", "resume.py"}
+    assert set(files) == {"shop/jobs.py", "start.py", "resume.py"}
     for name, code in files.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
