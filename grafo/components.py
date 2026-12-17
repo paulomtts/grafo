@@ -315,12 +315,24 @@ class Node(Generic[N]):
 
     async def redirect(self, targets: list["Node"]):
         """
-        Convenience method to disconnect all children and connect to a new target.
+        Disconnects every child, then connects each target.
+
+        A target that was already a child keeps its forward settings (the
+        forward name and `on_before_forward`). A new target gets none; call
+        `connect(target, forward=...)` yourself to forward into it.
         """
-        for child in self.children:
+        kept = {
+            target.uuid: self._forward_map[target.uuid]
+            for target in targets
+            if target in self.children and target.uuid in self._forward_map
+        }
+        # ? REASON: disconnect() removes from self.children; loop over a copy.
+        for child in list(self.children):
             await self.disconnect(child)
         for target in targets:
             await self.connect(target)
+            if target.uuid in kept:
+                self._forward_map[target.uuid] = kept[target.uuid]
 
     async def _on_before_run(self):
         """
