@@ -354,3 +354,51 @@ async def test_an_unfinished_node_outside_the_tree_is_a_marker():
     assert list(state.nodes) == ["b"]
     with pytest.raises(PendingLambdaError, match="read node\\(s\\) 'ext'"):
         restore(state)
+
+
+# --- R4: runs that cannot go on restore for inspection ---
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_run_with_a_marker_restores_for_inspection():
+    na, _ = await _guarded(lambda a: lambda: a.output["x"])
+    executor = TreeExecutor(roots=[na])
+    await executor.stop_tree()
+    state = executor.snapshot()
+
+    restored = restore(state)
+
+    assert restored.status is RunStatus.CANCELLED
+    assert isinstance(child(restored, "b").kwargs["value"], PendingLambda)
+    assert restored.snapshot().nodes["b"].kwargs == state.nodes["b"].kwargs
+    assert restored.snapshot().summary() == state.summary()
+
+
+@pytest.mark.asyncio
+async def test_a_completed_run_with_a_marker_on_a_node_that_never_ran():
+    ext = Node(a_task, uuid="ext", timeout=5)
+    spare = Node(b_task, uuid="spare", timeout=5, kwargs={"value": lambda: ext.output})
+    root = Node(a_task, uuid="root", timeout=5, on_after_run=(record, {"value": spare}))
+    executor = TreeExecutor(roots=[root])
+    await executor.run()
+    state = executor.snapshot()
+    assert state.status is RunStatus.COMPLETED
+    assert state.nodes["spare"].kwargs == {"value": {"$lambda": {"reads": ["ext"]}}}
+
+    restored = restore(state)
+
+    assert restored.status is RunStatus.COMPLETED
+    assert restored.snapshot().nodes["spare"].kwargs == state.nodes["spare"].kwargs
+
+
+@pytest.mark.asyncio
+async def test_run_on_a_restored_run_with_placeholders_is_refused_before_it_starts():
+    na, nb = await _guarded(lambda a: lambda: a.output["x"])
+    executor = TreeExecutor(roots=[na])
+    await executor.stop_tree()
+    restored = restore(executor.snapshot())
+    assert restored.status is RunStatus.CANCELLED
+
+    with pytest.raises(PendingLambdaError, match="Cannot run node 'b', kwargs"):
+        await restored.run()
+    assert restored.events == executor.events
