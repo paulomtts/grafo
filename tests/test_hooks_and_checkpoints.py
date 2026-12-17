@@ -2,6 +2,7 @@
 restore, and the `checkpoint_failed` event."""
 
 import json
+from typing import Any
 
 import pytest
 
@@ -20,9 +21,11 @@ from grafo.errors import ForwardingOverrideError
 def clean_registries():
     TaskRegistry.clear()
     HookRegistry.clear()
+    INSIDE.clear()
     yield
     TaskRegistry.clear()
     HookRegistry.clear()
+    INSIDE.clear()
 
 
 def roundtrip(state: RunState) -> RunState:
@@ -275,3 +278,249 @@ async def test_checkpoint_failed_survives_a_save_and_restore():
     ]
     assert saves[-1].summary()["status"] == "failed"
     assert restored.status is RunStatus.FAILED
+
+
+# --- the guide's redirect pattern through checkpoints and restores ---
+
+INSIDE: dict[str, Any] = {}
+
+
+async def process_success(data: str) -> str:
+    return f"Success: {data}"
+
+
+async def process_failure(data: str) -> str:
+    return f"Failure: {data}"
+
+
+async def router_coroutine(data: str) -> str:
+    if "router" in INSIDE:
+        INSIDE.pop("router")()
+    return data.strip()
+
+
+async def redirect_callback(router_node: Node, success_node: Node, failure_node: Node):
+    if len(router_node.output) > 5:
+        await router_node.redirect([success_node])
+    else:
+        await router_node.redirect([failure_node])
+    if "redirected" in INSIDE:
+        INSIDE.pop("redirected")()
+
+
+def register_router() -> None:
+    """Fill the registries as a new process that imports the module would."""
+    TaskRegistry.clear()
+    HookRegistry.clear()
+    TaskRegistry.register("process_success", process_success)
+    TaskRegistry.register("process_failure", process_failure)
+    TaskRegistry.register("router_coroutine", router_coroutine)
+    HookRegistry.register("redirect_callback", redirect_callback)
+
+
+async def router_tree(text: str) -> Node:
+    success_node = Node(coroutine=process_success, uuid="success", timeout=5)
+    failure_node = Node(coroutine=process_failure, uuid="failure", timeout=5)
+    router = Node(
+        coroutine=router_coroutine, uuid="router", timeout=5, kwargs={"data": text}
+    )
+    router.on_after_run = (
+        redirect_callback,
+        {
+            "router_node": lambda: router,
+            "success_node": success_node,
+            "failure_node": failure_node,
+        },
+    )
+    await router.connect(success_node, forward=Node.AUTO)
+    await router.connect(failure_node, forward=Node.AUTO)
+    return router
+
+
+def nodes_of(executor: TreeExecutor) -> dict[str, Node]:
+    """Every node of a restored run: the tree, and the nodes the router's
+    hook kwargs refer to."""
+    router = executor.roots[0]
+    assert router.on_after_run is not None
+    hook_kwargs = router.on_after_run[1] or {}
+    found = {"router": router}
+    found.update({n.uuid: n for n in hook_kwargs.values() if isinstance(n, Node)})
+    return found
+
+
+CASES = [
+    ("  a long input  ", "success", "failure", "Success: a long input"),
+    (" tiny ", "failure", "success", "Failure: tiny"),
+]
+
+
+def assert_chosen_ran_once(
+    executor: TreeExecutor, chosen: str, other: str, output: str
+) -> None:
+    assert executor.status is RunStatus.COMPLETED
+    nodes = nodes_of(executor)
+    assert nodes["router"].children == [nodes[chosen]]
+    assert (nodes[chosen].runs, nodes[chosen].output) == (1, output)
+    assert nodes[other].runs == 0
+
+
+async def checkpoints_of(text: str) -> list[RunState]:
+    """A full run of the router tree with every checkpoint saved."""
+    register_router()
+    states: list[RunState] = []
+
+    async def save(state: RunState) -> None:
+        states.append(roundtrip(state))
+
+    executor = TreeExecutor(roots=[await router_tree(text)], on_checkpoint=save)
+    await executor.run()
+    assert executor.status is RunStatus.COMPLETED
+    return states
+
+
+def at(states: list[RunState], kind: str, node: str | None) -> RunState:
+    return next(
+        s for s in states if (s.events[-1].type, s.events[-1].node) == (kind, node)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,chosen,other,output", CASES)
+async def test_redirect_pattern_from_a_save_before_the_router_ran(
+    text, chosen, other, output
+):
+    register_router()
+    router = await router_tree(text)
+    state = roundtrip(TreeExecutor(roots=[router]).snapshot())
+
+    register_router()
+    restored = TreeExecutor.restore(state)
+    await restored.run()
+
+    assert_chosen_ran_once(restored, chosen, other, output)
+    assert nodes_of(restored)["router"].runs == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,chosen,other,output", CASES)
+async def test_redirect_pattern_from_a_crash_save_while_the_router_ran(
+    text, chosen, other, output
+):
+    register_router()
+    router = await router_tree(text)
+    executor = TreeExecutor(roots=[router])
+    inside: list[RunState] = []
+    INSIDE["router"] = lambda: inside.append(roundtrip(executor.snapshot()))
+    await executor.run()
+
+    register_router()
+    restored = TreeExecutor.restore(inside[0])
+    await restored.resume()
+
+    assert_chosen_ran_once(restored, chosen, other, output)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,chosen,other,output", CASES)
+async def test_redirect_pattern_from_the_checkpoint_after_the_router_redirected(
+    text, chosen, other, output
+):
+    state = at(await checkpoints_of(text), "node_finished", "router")
+    assert [(e.parent, e.child, e.forward) for e in state.edges] == [
+        ("router", chosen, "data")
+    ]
+
+    register_router()
+    restored = TreeExecutor.restore(state)
+    await restored.resume()
+
+    assert_chosen_ran_once(restored, chosen, other, output)
+    assert nodes_of(restored)["router"].runs == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,chosen,other,output", CASES)
+async def test_redirect_pattern_from_the_checkpoint_after_the_branch_ran(
+    text, chosen, other, output
+):
+    state = at(await checkpoints_of(text), "node_finished", chosen)
+
+    register_router()
+    restored = TreeExecutor.restore(state)
+    assert await restored.resume() == []
+
+    assert_chosen_ran_once(restored, chosen, other, output)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,chosen,other,output", CASES)
+async def test_redirect_hook_runs_twice_after_a_crash_save_inside_it(
+    text, chosen, other, output
+):
+    """Saved inside on_after_run, after the redirect: the router comes back
+    ready, runs again, and its hook redirects again. The chosen branch keeps
+    its forward and runs once."""
+    register_router()
+    router = await router_tree(text)
+    executor = TreeExecutor(roots=[router])
+    inside: list[RunState] = []
+    INSIDE["redirected"] = lambda: inside.append(roundtrip(executor.snapshot()))
+    await executor.run()
+    crash = inside[0]
+    assert crash.nodes["router"].status.value == "ready"
+    assert [(e.child, e.forward) for e in crash.edges] == [(chosen, "data")]
+
+    register_router()
+    restored = TreeExecutor.restore(crash)
+    await restored.resume()
+
+    assert_chosen_ran_once(restored, chosen, other, output)
+    assert nodes_of(restored)["router"].runs == 2
+
+
+# --- a hook that connects runs again after a restore ---
+
+ATTACHED: list[str] = []
+
+
+async def attach(parent_node: Node, child_node: Node) -> None:
+    ATTACHED.append(child_node.uuid)
+    await parent_node.connect(child_node, forward="data")
+
+
+async def crash_inside(data: str = "") -> str:
+    if "parent" in INSIDE:
+        INSIDE.pop("parent")()
+    return "src"
+
+
+@pytest.mark.asyncio
+async def test_a_node_saved_while_running_runs_its_connect_hook_again_safely():
+    ATTACHED.clear()
+    TaskRegistry.register("crash_inside", crash_inside)
+    TaskRegistry.register("sink", _sink)
+    HookRegistry.register("attach", attach)
+    parent = Node(crash_inside, uuid="parent", timeout=5)
+    child = Node(_sink, uuid="child", timeout=5)
+    parent.on_before_run = (attach, {"parent_node": parent, "child_node": child})
+    executor = TreeExecutor(roots=[parent])
+    inside: list[RunState] = []
+    INSIDE["parent"] = lambda: inside.append(roundtrip(executor.snapshot()))
+    await executor.run()
+    crash = inside[0]
+    assert [(e.parent, e.child, e.forward) for e in crash.edges] == [
+        ("parent", "child", "data")
+    ]
+
+    restored = TreeExecutor.restore(crash)
+    await restored.resume()
+
+    assert ATTACHED == ["child", "child"]  # the hook ran twice
+    restored_parent = restored.roots[0]
+    assert len(restored_parent.children) == 1
+    restored_child = restored_parent.children[0]
+    assert len(restored_child._parent_events) == 1
+    assert (restored_child.runs, restored_child.output) == (1, "src|")
+    assert [(e.parent, e.child) for e in restored.snapshot().edges] == [
+        ("parent", "child")
+    ]
