@@ -242,7 +242,9 @@ def test_pause_is_sync_and_noop_when_created():
     assert not executor._stop.is_set()
     assert root.status is NodeStatus.PENDING
     assert root.runs == 0
-    assert grafo.__all__ == EXPORTS
+    # Other stories add exports too; check this story's names are present.
+    assert set(EXPORTS) <= set(grafo.__all__)
+    assert grafo.__all__ == sorted(grafo.__all__)
 
 
 # --- integration: pause() with a live run ------------------------------------
