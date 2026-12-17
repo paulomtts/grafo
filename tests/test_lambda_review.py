@@ -207,6 +207,121 @@ async def test_a_lambda_that_catches_the_tracking_error_is_still_a_marker():
     assert state.nodes["b"].kwargs == {"value": {"$lambda": {"reads": ["a"]}}}
 
 
+# --- R2: cycles ---
+
+
+async def _loop(x: Any) -> tuple[Node, Node, list[RunState]]:
+    na = Node(loop_task, uuid="a", timeout=5)
+    nb = Node(loop_b, uuid="b", timeout=5)
+    na.kwargs = {"x": x(nb), "me": na, "nxt": nb}
+    await na.connect(nb)
+    await nb.connect(na)
+    return na, nb, []
+
+
+@pytest.mark.asyncio
+async def test_a_cycle_with_a_computed_lambda_is_refused_at_the_checkpoint_after_a():
+    na, _, saves = await _loop(lambda b: lambda: (b.output or "") + "!")
+
+    async def save(state: RunState) -> None:
+        saves.append(roundtrip(state))
+
+    executor = TreeExecutor(roots=[na], on_checkpoint=save)
+    await executor.run()
+    assert SEEN == ["!", "B!"]
+    first = saves[0]
+    assert first.nodes["a"].status is NodeStatus.DONE
+    assert first.nodes["a"].kwargs["x"] == {"$lambda": {"reads": ["b"]}}
+
+    with pytest.raises(PendingLambdaError) as info:
+        restore(first)
+    assert (info.value.node, info.value.slot, info.value.reads) == (
+        "a",
+        "kwargs",
+        ["b"],
+    )
+    assert "cycle" in str(info.value)
+
+
+@pytest.mark.asyncio
+async def test_a_cycle_node_with_a_value_from_a_done_read_is_still_a_marker():
+    """`a` is on a cycle, so it runs again; a value computed now would be
+    frozen. Only the exact form is restored in a cycle."""
+    root = Node(a_task, uuid="root", timeout=5)
+    na, _, _ = await _loop(lambda b: lambda: root.output["x"])
+    await root.connect(na)
+    executor = TreeExecutor(roots=[root])
+    await executor.run()
+
+    state = executor.snapshot()
+
+    assert state.nodes["a"].kwargs["x"] == {"$lambda": {"reads": ["root"]}}
+
+
+@pytest.mark.asyncio
+async def test_a_cycle_with_the_exact_form_resumes_like_the_live_run():
+    na, _, saves = await _loop(lambda b: lambda: b.output)
+
+    async def save(state: RunState) -> None:
+        saves.append(roundtrip(state))
+
+    await TreeExecutor(roots=[na], on_checkpoint=save).run()
+    assert SEEN == [None, "B"]
+    first = saves[0]
+    assert first.nodes["a"].kwargs["x"] == {"$output_of": "b"}
+
+    SEEN.clear()
+    restored = restore(first)
+    await restored.resume()
+
+    assert restored.status is RunStatus.COMPLETED
+    assert SEEN == ["B"]
+
+
+@pytest.mark.asyncio
+async def test_resume_refuses_a_ready_node_with_a_placeholder_before_it_starts():
+    g = Node(gated, uuid="g", timeout=5)
+    executor = TreeExecutor(roots=[g])
+    await executor.run()
+    assert executor.status is RunStatus.PAUSED
+    restored = restore(executor.snapshot())
+    restored.roots[0].kwargs["value"] = PendingLambda(("z",))
+    events = restored.events
+
+    with pytest.raises(PendingLambdaError, match="Cannot run node 'g', kwargs"):
+        await restored.resume()
+    assert restored.status is RunStatus.PAUSED
+    assert restored.events == events
+
+
+@pytest.mark.asyncio
+async def test_a_placeholder_node_that_a_hook_queues_later_fails_clearly():
+    """b is done with a marker (it read x before x finished), which restore()
+    allows. x's hook then connects b after x, so b would run again: the run
+    fails on b with PendingLambdaError instead of passing the placeholder."""
+    r = Node(a_task, uuid="r", timeout=5)
+    x = Node(gated, uuid="x", timeout=5)
+    b = Node(b_task, uuid="b", timeout=5, kwargs={"value": lambda: (x.output, 1)})
+    x.on_after_run = (attach, {"me": x, "other": b})
+    await r.connect(b)
+    await b.connect(x)
+    executor = TreeExecutor(roots=[r])
+    await executor.run()
+    assert executor.status is RunStatus.PAUSED
+    state = executor.snapshot()
+    assert state.nodes["b"].kwargs == {"value": {"$lambda": {"reads": ["x"]}}}
+
+    restored = restore(state)
+    GATE["open"] = True
+    await restored.resume()
+
+    assert restored.status is RunStatus.FAILED
+    failed = [e for e in restored.events if e.type == "node_failed"]
+    assert [(e.node, e.data["type"]) for e in failed if e.data] == [
+        ("b", "PendingLambdaError")
+    ]
+
+
 # --- R3: nodes outside the tree ---
 
 

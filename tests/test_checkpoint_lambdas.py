@@ -144,8 +144,9 @@ def verdict(executor: TreeExecutor) -> tuple[list[str], list[str]]:
 
 PENDING_B = (
     "Cannot restore node 'b', kwargs: the lambda at $['value'] read node(s) 'a' "
-    "before they finished, so it cannot be rebuilt from a save taken before "
-    "then. Forward the value with connect(..., forward=...), use the exact form "
+    "while the value could still change (they had not finished, or a cycle "
+    "runs them or this node again), so it cannot be rebuilt from this save. "
+    "Forward the value with connect(..., forward=...), use the exact form "
     "lambda: other.output, or restore a save taken after 'a' finished."
 )
 
@@ -226,7 +227,7 @@ async def test_crash_save_while_a_runs_stores_the_marker_and_restore_refuses_it(
 
     assert inside[0].nodes["a"].status is NodeStatus.READY
     assert inside[0].nodes["b"].kwargs == {"value": {"$lambda": {"reads": ["a"]}}}
-    with pytest.raises(PendingLambdaError, match="read node\\(s\\) 'a' before"):
+    with pytest.raises(PendingLambdaError, match="read node\\(s\\) 'a' while"):
         restore(inside[0])
 
 
@@ -429,7 +430,7 @@ async def test_running_node_with_a_lambda_on_an_unfinished_node_is_refused():
     crash = inside[0]
     assert crash.nodes["b"].status is NodeStatus.READY
     assert crash.nodes["b"].kwargs == {"value": {"$lambda": {"reads": ["c"]}}}
-    with pytest.raises(PendingLambdaError, match="read node\\(s\\) 'c' before"):
+    with pytest.raises(PendingLambdaError, match="read node\\(s\\) 'c' while"):
         restore(crash)
 
 

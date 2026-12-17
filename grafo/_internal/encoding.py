@@ -102,15 +102,27 @@ def _is_reserved_marker(value: dict[Any, Any]) -> bool:
 
 class SaveScope:
     """
-    What one save knows about the tree. `in_tree(node)`: the node is
-    reached from the roots through `children`, so the save stores it.
-    `pending(node)`: the node's output is not final, because it is not done.
-    With `roots=None` every node counts as in the tree.
+    What one save knows about the tree.
+
+    - `in_tree(node)`: the node is reached from the roots through
+      `children`, so the save stores it. With `roots=None` every node is.
+    - `on_cycle(node)`: the node lies on a directed cycle of `children`
+      edges, so a resume can run it again even when it is done.
+    - `pending(node)`: the node's output is not final: it is not done, or it
+      is on a cycle.
+    - `owner`: the node whose values are being encoded; set by the save
+      before it encodes each node.
     """
 
     def __init__(self, roots: Iterable[Node] | None) -> None:
+        self.owner: Node | None = None
         self._tree: set[Node] | None = None
+        # ? REASON: Tarjan's SCC state, kept across calls so a node met
+        # later (through a reference) extends it without redoing the tree.
+        self._index: dict[Node, int] = {}
+        self._cyclic: set[Node] = set()
         if roots is not None:
+            roots = list(roots)
             self._tree = set()
             queue = list(roots)
             while queue:
@@ -118,12 +130,56 @@ class SaveScope:
                 if node not in self._tree:
                     self._tree.add(node)
                     queue.extend(node.children)
+            for root in roots:
+                self._scan(root)
 
     def in_tree(self, node: Node) -> bool:
         return self._tree is None or node in self._tree
 
+    def on_cycle(self, node: Node) -> bool:
+        if node not in self._index:
+            self._scan(node)
+        return node in self._cyclic
+
     def pending(self, node: Node) -> bool:
-        return node.status is not NodeStatus.DONE
+        return node.status is not NodeStatus.DONE or self.on_cycle(node)
+
+    def _scan(self, start: Node) -> None:
+        """Iterative Tarjan from `start` over nodes not indexed yet."""
+        if start in self._index:
+            return
+        low: dict[Node, int] = {}
+        stack: list[Node] = []
+        on_stack: set[Node] = set()
+        work: list[tuple[Node, int]] = [(start, 0)]
+        while work:
+            node, next_child = work.pop()
+            if next_child == 0:
+                self._index[node] = low[node] = len(self._index)
+                stack.append(node)
+                on_stack.add(node)
+            children = node.children
+            if next_child < len(children):
+                work.append((node, next_child + 1))
+                child = children[next_child]
+                if child not in self._index:
+                    work.append((child, 0))
+                elif child in on_stack:
+                    low[node] = min(low[node], self._index[child])
+                continue
+            for child in children:
+                if child in on_stack and child in low:
+                    low[node] = min(low[node], low[child])
+            if low[node] == self._index[node]:
+                component = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    component.append(member)
+                    if member is node:
+                        break
+                if len(component) > 1 or node in node.children:
+                    self._cyclic.update(component)
 
 
 class _Context:
@@ -209,6 +265,14 @@ def _unfinished(reads: list[tuple[Node, Any]], scope: "SaveScope") -> list[str]:
     return sorted({node.uuid for node, _ in reads if scope.pending(node)})
 
 
+def _all_reads(reads: list[tuple[Node, Any]]) -> list[str]:
+    return sorted({node.uuid for node, _ in reads})
+
+
+def _owner_on_cycle(scope: SaveScope) -> bool:
+    return scope.owner is not None and scope.on_cycle(scope.owner)
+
+
 def _encode_lambda(
     fn: Any,
     path: str,
@@ -226,6 +290,8 @@ def _encode_lambda(
             unfinished = _unfinished(reads, scope)
             if unfinished:
                 return {LAMBDA_KEY: {"reads": unfinished}}
+            if reads and _owner_on_cycle(scope):
+                return {LAMBDA_KEY: {"reads": _all_reads(reads)}}
             raise UnserializableValueError(
                 f"Cannot encode value at {path}: the lambda raised "
                 f"{type(exc).__qualname__}: {exc}",
@@ -241,6 +307,10 @@ def _encode_lambda(
     unfinished = _unfinished(reads, scope)
     if unfinished:
         return {LAMBDA_KEY: {"reads": unfinished}}
+    if reads and _owner_on_cycle(scope):
+        # ? REASON: the owner runs again in its cycle; a value computed now
+        # would be frozen, while the live run computes it again each time.
+        return {LAMBDA_KEY: {"reads": _all_reads(reads)}}
     if _is_lambda(result):
         raise UnserializableValueError(
             f"Cannot encode value at {path}: the lambda returned a value of "
@@ -328,7 +398,6 @@ def decode(
     *,
     nodes: Mapping[str, Node],
     codec: Codec | None = None,
-    pending: list[tuple[str, PendingLambda]] | None = None,
 ) -> Any:
     """
     Return the value that `data` (an `encode` result after a JSON round trip)
@@ -336,13 +405,10 @@ def decode(
     a function that returns that node's output when called, and
     `{"$lambda": ...}` a `PendingLambda`.
 
-    If `pending` is a list, `(path, marker)` is appended to it for each
-    `PendingLambda` made, in the order met.
-
     :raises UnserializableValueError: if `data` cannot be decoded; `err.path`
         names its position, starting at `$`.
     """
-    return _decode(data, _ROOT, nodes, codec, pending)
+    return _decode(data, _ROOT, nodes, codec)
 
 
 def _decode(
@@ -350,13 +416,12 @@ def _decode(
     path: str,
     nodes: Mapping[str, Node],
     codec: Codec | None,
-    pending: list[tuple[str, PendingLambda]] | None = None,
 ) -> Any:
     if data is None or type(data) in (bool, int, float, str):
         return data
     if type(data) is list:
         return [
-            _decode(item, f"{path}[{index}]", nodes, codec, pending)
+            _decode(item, f"{path}[{index}]", nodes, codec)
             for index, item in enumerate(data)
         ]
     if type(data) is dict and all(type(key) is str for key in data):
@@ -368,12 +433,9 @@ def _decode(
             node = _decode_node(data[OUTPUT_OF_KEY], path, nodes, OUTPUT_OF_KEY)
             return _output_reference(node)
         if list(data) == [LAMBDA_KEY]:
-            marker = _decode_pending(data[LAMBDA_KEY], path)
-            if pending is not None:
-                pending.append((path, marker))
-            return marker
+            return _decode_pending(data[LAMBDA_KEY], path)
         return {
-            key: _decode(item, f"{path}[{key!r}]", nodes, codec, pending)
+            key: _decode(item, f"{path}[{key!r}]", nodes, codec)
             for key, item in data.items()
         }
     raise UnserializableValueError(
