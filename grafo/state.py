@@ -95,6 +95,23 @@ def _require_mapping(data: Any, name: str) -> Mapping[str, Any]:
     return data
 
 
+def _key(data: Mapping[str, Any], key: str, where: str) -> Any:
+    """`data[key]`, or ValueError naming the missing key and `where` it is."""
+    if key not in data:
+        raise ValueError(f"Invalid saved run: {where} is missing key {key!r}.")
+    return data[key]
+
+
+def _int(data: Mapping[str, Any], key: str, where: str) -> int:
+    """`_key()` that also checks the value is an int (not a bool)."""
+    value = _key(data, key, where)
+    if type(value) is not int:
+        raise ValueError(
+            f"Invalid saved run: {where} key {key!r} must be an int, got {value!r}."
+        )
+    return value
+
+
 def _event_to_dict(event: "Event", name: str) -> dict[str, Any]:
     """`Event.to_dict()`, with `name` used for the `at` field in errors."""
     return {
@@ -137,15 +154,22 @@ class Event:
 
     @classmethod
     def from_dict(cls, data: Any) -> "Event":
-        """Builds an `Event` from the dict `to_dict()` returns."""
-        data = _require_mapping(data, "Event")
-        return cls(
-            seq=data["seq"],
-            at=_parse_time(data["at"], "at"),
-            type=data["type"],
-            node=data.get("node"),
-            data=copy.deepcopy(data.get("data")),
-        )
+        """
+        Builds an `Event` from the dict `to_dict()` returns. A missing key, or
+        a `seq` that is not an int, raises ValueError.
+        """
+        return _event_from_dict(data, "event")
+
+
+def _event_from_dict(data: Any, where: str) -> Event:
+    data = _require_mapping(data, "Event")
+    return Event(
+        seq=_int(data, "seq", where),
+        at=_parse_time(_key(data, "at", where), "at"),
+        type=_key(data, "type", where),
+        node=data.get("node"),
+        data=copy.deepcopy(data.get("data")),
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -165,16 +189,22 @@ class HookState:
     @classmethod
     def from_dict(cls, data: Any) -> "HookState":
         """Builds a `HookState` from the dict `to_dict()` returns."""
-        data = _require_mapping(data, "HookState")
-        return cls(hook=data["hook"], kwargs=copy.deepcopy(data.get("kwargs", {})))
+        return _hook_state_from_dict(data, "hook")
+
+
+def _hook_state_from_dict(data: Any, where: str) -> HookState:
+    data = _require_mapping(data, "HookState")
+    return HookState(
+        hook=_key(data, "hook", where), kwargs=copy.deepcopy(data.get("kwargs", {}))
+    )
 
 
 def _hook_to_dict(hook: HookState | None) -> dict[str, Any] | None:
     return None if hook is None else hook.to_dict()
 
 
-def _hook_from_dict(data: Any) -> HookState | None:
-    return None if data is None else HookState.from_dict(data)
+def _hook_from_dict(data: Any, where: str = "hook") -> HookState | None:
+    return None if data is None else _hook_state_from_dict(data, where)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -204,13 +234,19 @@ class EdgeState:
     @classmethod
     def from_dict(cls, data: Any) -> "EdgeState":
         """Builds an `EdgeState` from the dict `to_dict()` returns."""
-        data = _require_mapping(data, "EdgeState")
-        return cls(
-            parent=data["from"],
-            child=data["to"],
-            forward=data.get("forward"),
-            on_before_forward=_hook_from_dict(data.get("on_before_forward")),
-        )
+        return _edge_from_dict(data, "edge")
+
+
+def _edge_from_dict(data: Any, where: str) -> EdgeState:
+    data = _require_mapping(data, "EdgeState")
+    return EdgeState(
+        parent=_key(data, "from", where),
+        child=_key(data, "to", where),
+        forward=data.get("forward"),
+        on_before_forward=_hook_from_dict(
+            data.get("on_before_forward"), f"{where} on_before_forward"
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -237,13 +273,17 @@ class ErrorState:
     @classmethod
     def from_dict(cls, data: Any) -> "ErrorState":
         """Builds an `ErrorState` from the dict `to_dict()` returns."""
-        data = _require_mapping(data, "ErrorState")
-        return cls(
-            node=data.get("node"),
-            type=data["type"],
-            message=data["message"],
-            traceback=data.get("traceback", ""),
-        )
+        return _error_from_dict(data, "error")
+
+
+def _error_from_dict(data: Any, where: str) -> ErrorState:
+    data = _require_mapping(data, "ErrorState")
+    return ErrorState(
+        node=data.get("node"),
+        type=_key(data, "type", where),
+        message=_key(data, "message", where),
+        traceback=data.get("traceback", ""),
+    )
 
 
 _HOOK_SLOTS = ("on_connect", "on_disconnect", "on_before_run", "on_after_run")
@@ -302,33 +342,39 @@ class NodeState:
         """
         Builds a `NodeState` from the dict `to_dict()` returns. `"hooks"` may
         be missing or None; a hook set to None is not set; a key in `"hooks"`
-        that is not a hook name raises ValueError.
+        that is not a hook name raises ValueError. A missing required key, or
+        a `runs` or `level` that is not an int, raises ValueError.
         """
-        data = _require_mapping(data, "NodeState")
-        hooks = data.get("hooks")
-        if hooks is None:
-            hooks = {}
-        hooks = _require_mapping(hooks, "NodeState hooks")
-        for slot in hooks:
-            if slot not in _HOOK_SLOTS:
-                raise ValueError(
-                    f"Unknown hook {slot!r} in node hooks; "
-                    f"expected one of {', '.join(_HOOK_SLOTS)}."
-                )
-        return cls(
-            task=data["task"],
-            status=NodeStatus(data["status"]),
-            runs=data["runs"],
-            level=data["level"],
-            timeout=data.get("timeout"),
-            kwargs=copy.deepcopy(data.get("kwargs", {})),
-            output=copy.deepcopy(data.get("output")),
-            runtime=data.get("runtime", 0.0),
-            on_connect=_hook_from_dict(hooks.get("on_connect")),
-            on_disconnect=_hook_from_dict(hooks.get("on_disconnect")),
-            on_before_run=_hook_from_dict(hooks.get("on_before_run")),
-            on_after_run=_hook_from_dict(hooks.get("on_after_run")),
-        )
+        return _node_from_dict(data, "node")
+
+
+def _node_from_dict(data: Any, where: str) -> NodeState:
+    data = _require_mapping(data, "NodeState")
+    hooks = data.get("hooks")
+    if hooks is None:
+        hooks = {}
+    hooks = _require_mapping(hooks, "NodeState hooks")
+    for slot in hooks:
+        if slot not in _HOOK_SLOTS:
+            raise ValueError(
+                f"Unknown hook {slot!r} in node hooks; "
+                f"expected one of {', '.join(_HOOK_SLOTS)}."
+            )
+    saved_hooks = {
+        slot: _hook_from_dict(hooks.get(slot), f"{where} hook {slot!r}")
+        for slot in _HOOK_SLOTS
+    }
+    return NodeState(
+        task=_key(data, "task", where),
+        status=NodeStatus(_key(data, "status", where)),
+        runs=_int(data, "runs", where),
+        level=_int(data, "level", where),
+        timeout=data.get("timeout"),
+        kwargs=copy.deepcopy(data.get("kwargs", {})),
+        output=copy.deepcopy(data.get("output")),
+        runtime=data.get("runtime", 0.0),
+        **saved_hooks,
+    )
 
 
 _NODE_EVENTS = ("node_started", "node_finished", "node_failed")
@@ -417,7 +463,11 @@ class RunState:
     def from_dict(cls, data: Any) -> "RunState":
         """
         Builds a `RunState` from the dict `to_dict()` returns. Checks
-        `data["schema"]` before reading any other key.
+        `data["schema"]` before reading any other key. A missing required key
+        raises ValueError naming it and where it is, for example
+        `Invalid saved run: node 'a' is missing key 'runs'.`; so does a node
+        `runs` or `level`, or an event `seq`, that is not an int. Unknown
+        extra keys are ignored.
         """
         data = _require_mapping(data, "RunState")
         if "schema" not in data:
@@ -432,15 +482,27 @@ class RunState:
             )
         nodes = _require_mapping(data.get("nodes", {}), "RunState nodes")
         return cls(
-            run_id=data["run_id"],
-            status=RunStatus(data["status"]),
-            saved_at=_parse_time(data["saved_at"], "saved_at"),
+            run_id=_key(data, "run_id", "run"),
+            status=RunStatus(_key(data, "status", "run")),
+            saved_at=_parse_time(_key(data, "saved_at", "run"), "saved_at"),
             description=data.get("description", ""),
             roots=list(data.get("roots", [])),
-            nodes={uuid: NodeState.from_dict(node) for uuid, node in nodes.items()},
-            edges=[EdgeState.from_dict(edge) for edge in data.get("edges", [])],
-            errors=[ErrorState.from_dict(error) for error in data.get("errors", [])],
-            events=[Event.from_dict(event) for event in data.get("events", [])],
+            nodes={
+                uuid: _node_from_dict(node, f"node {uuid!r}")
+                for uuid, node in nodes.items()
+            },
+            edges=[
+                _edge_from_dict(edge, f"edge {index}")
+                for index, edge in enumerate(data.get("edges", []))
+            ],
+            errors=[
+                _error_from_dict(error, f"error {index}")
+                for index, error in enumerate(data.get("errors", []))
+            ],
+            events=[
+                _event_from_dict(event, f"event {index}")
+                for index, event in enumerate(data.get("events", []))
+            ],
         )
 
     def summary(self, now: datetime | None = None) -> dict[str, Any]:

@@ -3,6 +3,7 @@ names the finding it covers (F1, F2, ...)."""
 
 import asyncio
 import json
+import re
 from typing import Any
 
 import pytest
@@ -630,3 +631,105 @@ def test_f10_another_instance_method_under_a_taken_name_raises():
         grafo.task("svc.m")(_Service("two").m)
     with pytest.raises(ValueError, match="already registered"):
         grafo.task("svc.other")(TaskRegistry.get("svc.m"))
+
+
+# --- F12: from_dict() names a missing key and checks basic types ---
+
+
+async def _saved_run_dict() -> dict[str, Any]:
+    async def a_task():
+        return 1
+
+    async def after():
+        return None
+
+    TaskRegistry.register("a_task", a_task)
+    HookRegistry.register("after", after)
+    a = Node(a_task, uuid="a", timeout=5, on_after_run=(after, None))
+    b = Node(a_task, uuid="b", timeout=5)
+    await a.connect(b)
+    executor = TreeExecutor(roots=[a])
+    await executor.run()
+    return json.loads(json.dumps(executor.snapshot().to_dict()))
+
+
+def _drop(data: dict[str, Any], *path: Any) -> dict[str, Any]:
+    target: Any = data
+    for key in path[:-1]:
+        target = target[key]
+    del target[path[-1]]
+    return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        (("nodes", "a", "runs"), "Invalid saved run: node 'a' is missing key 'runs'"),
+        (("nodes", "b", "task"), "Invalid saved run: node 'b' is missing key 'task'"),
+        (("nodes", "a", "status"), "node 'a' is missing key 'status'"),
+        (("nodes", "a", "level"), "node 'a' is missing key 'level'"),
+        (("run_id",), "Invalid saved run: run is missing key 'run_id'"),
+        (("status",), "run is missing key 'status'"),
+        (("saved_at",), "run is missing key 'saved_at'"),
+        (("events", 0, "seq"), "event 0 is missing key 'seq'"),
+        (("events", 1, "type"), "event 1 is missing key 'type'"),
+        (("events", 2, "at"), "event 2 is missing key 'at'"),
+        (("edges", 0, "from"), "edge 0 is missing key 'from'"),
+        (("edges", 0, "to"), "edge 0 is missing key 'to'"),
+        (
+            ("nodes", "a", "hooks", "on_after_run", "hook"),
+            "node 'a' hook 'on_after_run' is missing key 'hook'",
+        ),
+    ],
+)
+async def test_f12_missing_key_raises_value_error_naming_it(path, message):
+    data = _drop(await _saved_run_dict(), *path)
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        RunState.from_dict(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        (("nodes", "a", "runs"), "lots", "node 'a' key 'runs' must be an int"),
+        (("nodes", "a", "runs"), True, "node 'a' key 'runs' must be an int"),
+        (("nodes", "a", "level"), 1.5, "node 'a' key 'level' must be an int"),
+        (("events", 0, "seq"), "x", "event 0 key 'seq' must be an int"),
+        (("nodes", "a", "status"), "bogus", "'bogus' is not a valid NodeStatus"),
+        (("status",), "bogus", "'bogus' is not a valid RunStatus"),
+    ],
+)
+async def test_f12_wrong_type_raises_value_error(path, value, message):
+    data = await _saved_run_dict()
+    target: Any = data
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        RunState.from_dict(data)
+
+
+@pytest.mark.asyncio
+async def test_f12_unknown_extra_keys_are_still_accepted():
+    data = await _saved_run_dict()
+    data["future"] = 1
+    data["nodes"]["a"]["future"] = {"x": 1}
+    data["events"][0]["future"] = None
+    data["edges"][0]["future"] = []
+
+    state = RunState.from_dict(data)
+
+    assert state.nodes["a"].runs == 1
+
+
+def test_f12_standalone_from_dict_names_the_missing_key():
+    from grafo import Event, NodeState
+
+    with pytest.raises(ValueError, match="node is missing key 'runs'"):
+        NodeState.from_dict({"task": "t", "status": "done", "level": 0})
+    with pytest.raises(ValueError, match="event is missing key 'seq'"):
+        Event.from_dict({"at": "2026-01-01T00:00:00Z", "type": "x"})

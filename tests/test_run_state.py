@@ -466,7 +466,7 @@ def _saved_at_not_iso(d: dict) -> None:
 @pytest.mark.parametrize(
     ("change", "error", "text"),
     [
-        (_without_run_id, KeyError, "run_id"),
+        (_without_run_id, ValueError, "missing key 'run_id'"),
         (_bad_run_status, ValueError, "sleeping"),
         (_bad_node_status, ValueError, "waiting"),
         (_bad_hook_slot, ValueError, "on_finish"),
@@ -499,15 +499,15 @@ def test_from_dict_defaults_and_required_keys_on_parts():
         parent="a", child="b"
     )
 
-    with pytest.raises(KeyError, match="hook"):
+    with pytest.raises(ValueError, match="missing key 'hook'"):
         HookState.from_dict({"kwargs": {}})
-    with pytest.raises(KeyError, match="message"):
+    with pytest.raises(ValueError, match="missing key 'message'"):
         ErrorState.from_dict({"type": "E"})
-    with pytest.raises(KeyError, match="to"):
+    with pytest.raises(ValueError, match="missing key 'to'"):
         EdgeState.from_dict({"from": "a"})
-    with pytest.raises(KeyError, match="level"):
+    with pytest.raises(ValueError, match="missing key 'level'"):
         NodeState.from_dict({"task": "t", "status": "pending", "runs": 0})
-    with pytest.raises(KeyError, match="at"):
+    with pytest.raises(ValueError, match="missing key 'at'"):
         Event.from_dict({"seq": 1, "type": "run_started"})
 
 
