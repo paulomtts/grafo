@@ -499,3 +499,59 @@ async def test_f13_a_plain_function_kwarg_is_treated_like_a_lambda():
     await executor.run()
     assert b.output == "plain"  # the run calls it
     assert executor.snapshot().nodes["b"].kwargs == {"value": "plain"}
+
+
+# --- F4: TreeExecutor(codec=...) is used by snapshot(), validate() and
+# on_checkpoint ---
+
+
+class _DateCodec:
+    def encode(self, value: Any) -> Any:
+        return value.isoformat()
+
+    def decode(self, data: Any) -> Any:
+        from datetime import datetime
+
+        return datetime.fromisoformat(data)
+
+
+async def _dated_node() -> Node:
+    from datetime import datetime
+
+    async def when(at):
+        return at
+
+    TaskRegistry.register("when", when)
+    return Node(when, uuid="w", timeout=5, kwargs={"at": datetime(2026, 1, 1)})
+
+
+@pytest.mark.asyncio
+async def test_f4_executor_codec_is_the_default_for_snapshot_and_validate():
+    node = await _dated_node()
+    executor = TreeExecutor(roots=[node], codec=_DateCodec())
+
+    executor.validate()
+    state = executor.snapshot()
+
+    assert state.nodes["w"].kwargs == {"at": {"$codec": "2026-01-01T00:00:00"}}
+
+
+@pytest.mark.asyncio
+async def test_f4_on_checkpoint_saves_with_the_executor_codec():
+    node = await _dated_node()
+    saves: list[dict[str, Any]] = []
+
+    async def save(state: RunState) -> None:
+        saves.append(state.to_dict())
+
+    executor = TreeExecutor(roots=[node], on_checkpoint=save, codec=_DateCodec())
+
+    await executor.run()
+
+    assert executor.status is RunStatus.COMPLETED, executor.errors
+    assert saves[-1]["nodes"]["w"]["output"] == {"$codec": "2026-01-01T00:00:00"}
+    restored = TreeExecutor.restore(
+        RunState.from_dict(json.loads(json.dumps(saves[-1]))), codec=_DateCodec()
+    )
+    assert restored.snapshot().to_dict()["nodes"] == saves[-1]["nodes"]
+    assert restored.roots[0].output.year == 2026

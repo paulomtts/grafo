@@ -580,6 +580,9 @@ class TreeExecutor(Generic[N]):
             When it is set, `run()`, `yielding()` and `resume()` first call
             `validate()`, so a tree that a checkpoint cannot save fails with
             `ValidationError` before any node starts.
+        codec: Optional; the `Codec` for values that are not JSON data. It
+            is used by the checkpoint saves and their automatic `validate()`,
+            and by `snapshot()` and `validate()` when they get no codec.
     """
 
     def __init__(
@@ -589,6 +592,8 @@ class TreeExecutor(Generic[N]):
         roots: list[Node] | None = None,
         clock: Callable[[], datetime] | None = None,
         on_checkpoint: Callable[[RunState], Awaitable[Any]] | None = None,
+        *,
+        codec: Codec | None = None,
     ):
         _check_on_checkpoint(on_checkpoint)
         self._uuid = uuid or str(uuid4())
@@ -596,6 +601,7 @@ class TreeExecutor(Generic[N]):
         self._roots = roots or []
         self._clock = clock
         self._on_checkpoint = on_checkpoint
+        self._codec = codec
 
         self._workers = []
         self._busy = 0  # ? REASON: workers currently inside node.run(), never removable
@@ -748,7 +754,7 @@ class TreeExecutor(Generic[N]):
         Saves every root, every child of a saved node, and every Node that a
         saved node's kwargs, output or hook kwargs refer to. A node that is
         still running is saved as `ready`. `codec` encodes values that are not
-        JSON data.
+        JSON data; when it is None, the executor's own `codec` is used.
 
         A lambda (any plain function) in kwargs or hook kwargs is called and
         its value saved. For a node that has not finished (it runs again on
@@ -762,6 +768,8 @@ class TreeExecutor(Generic[N]):
             UnserializableValueError: a value cannot be encoded; `node` and
                 `slot` say where it is.
         """
+        if codec is None:
+            codec = self._codec
         saved_at = self._now()
         nodes: dict[str, NodeState] = {}
         saved: dict[str, Node] = {}
@@ -803,7 +811,8 @@ class TreeExecutor(Generic[N]):
 
         For each node it checks: no other node has its uuid; its coroutine
         and hooks are registered; its kwargs, output and hook kwargs can be
-        encoded with `codec`; for each forward edge, the child has no kwarg
+        encoded with `codec` (the executor's own `codec` when it is None);
+        for each forward edge, the child has no kwarg
         of the forward name (unless this node already started once, see
         `events`) and the child's coroutine accepts it.
 
@@ -819,6 +828,8 @@ class TreeExecutor(Generic[N]):
         Raises:
             ValidationError: one or more problems; `problems` lists them all.
         """
+        if codec is None:
+            codec = self._codec
         problems: list[Exception] = []
         ran = {event.node for event in self._events if event.type == "node_started"}
         seen: dict[str, Node] = {}
@@ -862,8 +873,9 @@ class TreeExecutor(Generic[N]):
         with `state`.
 
         Task and hook names are looked up in `TaskRegistry` and
-        `HookRegistry`. `codec` decodes `{"$codec": ...}` values; it is not
-        stored. `clock` becomes the new executor's clock. A node saved as
+        `HookRegistry`. `codec` decodes `{"$codec": ...}` values and becomes
+        the new executor's `codec`, so its checkpoints and snapshots encode
+        with it; it is not stored in `state`. `clock` becomes the new executor's clock. A node saved as
         `running` is restored as `ready`. Each saved error becomes a
         `RestoredError`. `on_checkpoint` becomes the new executor's hook; it
         is not stored in `state` and `restore()` never calls it. A state
@@ -892,6 +904,7 @@ class TreeExecutor(Generic[N]):
             roots=[nodes[uuid] for uuid in state.roots],
             clock=clock,
             on_checkpoint=on_checkpoint,
+            codec=codec,
         )
         executor._status = RunStatus(state.status)
         executor._restored_running = executor._status is RunStatus.RUNNING

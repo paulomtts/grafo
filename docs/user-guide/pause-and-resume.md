@@ -525,7 +525,7 @@ The rules:
 - Two calls never overlap. A slow save slows the tree.
 - If the function raises, the error goes into `ex.errors` (with no node) and the run fails, as for a node error.
 - When `on_checkpoint` is set, `run()`, `yielding()` and `resume()` call `validate()` first. A tree that cannot be saved fails with `ValidationError` before any node starts.
-- The checkpoint is taken **without a codec**. A tree whose values need a codec cannot use `on_checkpoint`. Call `ex.snapshot(codec)` yourself instead, for example from a hook or after `run()` returns.
+- The checkpoint uses the executor's codec: `TreeExecutor(..., codec=...)`. Without one, a tree whose values are not JSON fails `validate()`. See [The codec](#the-codec).
 - Pass `on_checkpoint=` to `restore()` too, so a restored run keeps saving.
 
 ```python
@@ -904,6 +904,63 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+You can also give the codec to the executor: `TreeExecutor(..., codec=codec)`. Then `snapshot()` and `validate()` use it when you pass no codec, and so do the saves of `on_checkpoint` and the `validate()` that `run()`, `yielding()` and `resume()` call first. `restore(state, codec=...)` gives the codec to the new executor in the same way. A tree with values that are not JSON needs this to use `on_checkpoint`:
+
+```python
+import asyncio
+import json
+from decimal import Decimal
+
+import grafo
+from grafo import Node, RunState, TreeExecutor
+
+
+class PriceCodec:
+    def encode(self, value: object) -> object:
+        if isinstance(value, Decimal):
+            return str(value)
+        raise TypeError(f"cannot encode {type(value).__name__}")
+
+    def decode(self, data: object) -> object:
+        return Decimal(data)
+
+
+@grafo.task("codec_checkpoint_total")
+async def codec_checkpoint_total(price: Decimal, quantity: int) -> Decimal:
+    return price * quantity
+
+
+STORE: dict[str, str] = {}
+
+
+async def save(state: RunState) -> None:
+    STORE[state.run_id] = json.dumps(state.to_dict())
+
+
+async def main() -> None:
+    node = Node(
+        codec_checkpoint_total,
+        kwargs={"price": Decimal("19.99"), "quantity": 3},
+        uuid="total",
+    )
+    ex = TreeExecutor(
+        uuid="prices", roots=[node], on_checkpoint=save, codec=PriceCodec()
+    )
+    await ex.run()
+    print(ex.status.value)  # -> completed
+
+    data = json.loads(STORE["prices"])
+    print(data["nodes"]["total"]["output"])  # -> {'$codec': '59.97'}
+
+    restored = TreeExecutor.restore(
+        RunState.from_dict(data), codec=PriceCodec(), on_checkpoint=save
+    )
+    print(repr(restored.roots[0].output))  # -> Decimal('59.97')
+
+
+asyncio.run(main())
+```
+
 ## Failures and Atomic Nodes
 
 ### A failure does not raise
@@ -1142,7 +1199,7 @@ Grafo also logs a warning, "Node total has no expected type", for each restored 
 | Errors | Kept as `RestoredError` (original class name, message, traceback). The exception object itself is gone. |
 | Coroutines that were running (the asyncio tasks) | Not kept. Python cannot save a coroutine halfway, so the node runs again from its start. A yielding node also starts over. |
 | The queue, workers and locks | Not kept. `resume()` builds new ones and finds the ready nodes from the graph and the log. |
-| `on_checkpoint`, `clock` and `codec` | Not kept. Pass them to `restore()` again. |
+| `on_checkpoint`, `clock` and `codec` | Not kept. Pass them to `restore()` again; the restored executor then uses them. |
 | The node type parameter (`Node[int]`) | Not kept. Restored nodes do no type validation, and Grafo logs a warning for each. |
 
 ### Failure messages
