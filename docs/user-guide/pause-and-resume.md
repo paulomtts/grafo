@@ -66,13 +66,77 @@ The rules:
 - Registering the same function under the same name again does nothing. A name that another function already has, or a second name for one function, raises `ValueError`.
 - A new definition of the same module-level function (same module and same qualified name, as after `importlib.reload()` or when you run a notebook cell again) replaces the old one under its name.
 - A bound method works too: `grafo.task("billing.charge")(service.charge)`, then `Node(service.charge)`. Grafo finds it again on each attribute access.
-- A lambda (or any plain `def` function) in a node's `kwargs` or a hook's kwargs is not saved as a function. Grafo calls it when it saves the run:
-    - If the node is `done`, Grafo saves the value the lambda returns.
-    - If the node has not finished (`pending`, `ready`, `running` or `failed`), it runs again after a restore, and the lambda would give a different value then. So the lambda must return a `Node`, which Grafo saves as a reference to that node (for example `router_node=lambda: router`). Any other value makes the save fail with `UnserializableValueError`, and `validate()` lists it. To pass one node's output to another, use `connect(..., forward=...)` instead.
-- Grafo calls these lambdas at every save, and `on_checkpoint` saves after every node. Keep them free of side effects.
+- A lambda in kwargs is not saved as a function. See [Lambdas in a saved run](#lambdas-in-a-saved-run).
 - In a new process, import the modules that hold your tasks and hooks before you restore a run, so their decorators run. A saved name that is not registered makes `restore()` raise `UnregisteredTaskError`.
 
 Give every node you save an explicit `uuid=`. `restore()` finds nodes by uuid, and the default uuid is random, so a tree you build again in a new process would not match the saved one.
+
+### Lambdas in a saved run
+
+A lambda (or any plain `def` function) in a node's `kwargs`, a hook's kwargs or an `on_before_forward` kwargs is not saved as a function. Grafo calls it once at each save, and records each node whose `output` (or `aggregated_output`) it reads. Then:
+
+- **The exact output of one node.** The lambda read one node and returned that node's output object itself, as in `lambda: a.output`. Grafo saves a reference, `{"$output_of": "a"}`. After a restore it is again a function that reads `a.output` when the node runs. This works at any time, also before `a` finishes. (The test is object identity: `lambda: a.output or "none"` also counts when the output is truthy, because it returns the output object itself.)
+- **Every node it read is `done`, or it read none.** Grafo saves the value the lambda returns. A returned `Node` is saved as a reference, for example `router_node=lambda: router`.
+- **It read a node that is not `done`.** Its value is not known yet, so Grafo saves a marker, `{"$lambda": {"reads": ["a"]}}`, with the uuids of the unfinished nodes it read. This is also the case when the lambda raised, for example `a.output.upper()` while `a.output` is still `None`. The save does not fail, and `validate()` does not report it. But `restore()` refuses a marker in a node that will still run (`pending`, `ready`, `running` or `failed`) with `PendingLambdaError`, because the lambda itself was not saved and cannot be rebuilt. A marker in a `done` node is allowed: that node does not run again, and the marker is saved again as it is.
+- **It raised without reading an unfinished node.** The save fails with `UnserializableValueError`, and `validate()` lists it.
+- **It returned another function.** The save fails with `UnserializableValueError`. When the node runs, Grafo calls the lambda once and passes the returned function itself as the value, so there is no value to save.
+
+Grafo tracks only reads of `output` and `aggregated_output`. If a lambda reads anything else (`a.runs`, another attribute, a global variable, a database), Grafo saves the value it returns at save time, and a restored run uses that saved value. Keeping such values correct is your job.
+
+So, in a run that you want to restore at any point, pass one node's output to another with `connect(..., forward=...)` or with the exact form `lambda: a.output`. A lambda that computes from an output, such as `lambda: a.output.upper()`, can be restored from a save taken after `a` finished. Grafo calls these lambdas at every save, and `on_checkpoint` saves after every node, so keep them free of side effects.
+
+```python
+import asyncio
+import json
+
+import grafo
+from grafo import Node, PendingLambdaError, RunState, TreeExecutor
+
+SAVES: list[RunState] = []
+
+
+@grafo.task("lambda_demo_greet")
+async def lambda_demo_greet() -> str:
+    return "hello!"
+
+
+@grafo.task("lambda_demo_echo")
+async def lambda_demo_echo(value: str) -> str:
+    return value
+
+
+async def save(state: RunState) -> None:
+    SAVES.append(RunState.from_dict(json.loads(json.dumps(state.to_dict()))))
+
+
+async def main() -> None:
+    a = Node(lambda_demo_greet, uuid="a")
+    b = Node(lambda_demo_echo, uuid="b", kwargs={"value": lambda: a.output.upper()})
+    c = Node(lambda_demo_echo, uuid="c", kwargs={"value": lambda: a.output})
+    await a.connect(b)
+    await a.connect(c)
+    ex = TreeExecutor(roots=[a], on_checkpoint=save)
+
+    before = ex.snapshot()  # `a` has not run yet
+    print(before.nodes["b"].kwargs)  # -> {'value': {'$lambda': {'reads': ['a']}}}
+    print(before.nodes["c"].kwargs)  # -> {'value': {'$output_of': 'a'}}
+    try:
+        TreeExecutor.restore(before)
+    except PendingLambdaError as error:
+        print(error.node, error.slot, error.reads)  # -> b kwargs ['a']
+
+    await ex.run()
+    after_a = SAVES[0]  # the checkpoint taken right after `a` finished
+    print(after_a.nodes["b"].kwargs)  # -> {'value': 'HELLO!'}
+
+    restored = TreeExecutor.restore(after_a)
+    await restored.resume()
+    print([node.output for node in restored.roots[0].children])
+    # -> ['HELLO!', 'hello!']
+
+
+asyncio.run(main())
+```
 
 ## Pause a Run
 
@@ -394,6 +458,7 @@ asyncio.run(main())
 | `UnserializableValueError` | `snapshot()` meets a value that has no JSON form and there is no codec. The message names the node and the key. |
 | `UnsupportedSchemaError` | `RunState.from_dict()` gets a `schema` other than `grafo.run/1`. |
 | `UnregisteredTaskError` | `restore()` (or `TaskRegistry.get()`) meets a task or hook name that is not registered. |
+| `PendingLambdaError` | `restore()` meets a `{"$lambda": ...}` marker in a node that will still run. See [Lambdas in a saved run](#lambdas-in-a-saved-run). |
 
 ```python
 import asyncio
@@ -570,7 +635,7 @@ The rules:
 - `on_checkpoint` is an `async` function that takes a `RunState`. Grafo awaits it after every `node_finished` and `node_failed` event, and once when the run ends (`paused`, `completed`, `failed` or `cancelled`).
 - Two calls never overlap. A slow save slows the tree.
 - Each call gets a full snapshot of the whole tree and the whole event log, so its cost grows with the size of the tree. For 1000 nodes, the saves take about 5 seconds in total. For a big tree, save less often in your function: for example only when `state.status` is `paused`, `failed` or `completed`, or on every Nth call.
-- If the function raises, the error goes into `ex.errors` (with no node) and the run fails, as for a node error.
+- If the function raises, the error goes into `ex.errors` (with no node), a `checkpoint_failed` event is added to the log, and the run fails, as for a node error. The same happens when the snapshot itself cannot be taken. See [Hooks and Checkpoints](#hooks-and-checkpoints).
 - When `on_checkpoint` is set, `run()`, `yielding()` and `resume()` call `validate()` first. A tree that cannot be saved fails with `ValidationError` before any node starts.
 - The checkpoint uses the executor's codec: `TreeExecutor(..., codec=...)`. Without one, a tree whose values are not JSON fails `validate()`. See [The codec](#the-codec).
 - Pass `on_checkpoint=` to `restore()` too, so a restored run keeps saving.
@@ -611,6 +676,70 @@ async def main() -> None:
     await ex.run()
     print(ex.status is RunStatus.FAILED)  # -> True
     print(repr(ex.errors[0]))  # -> OSError('disk full')
+
+
+asyncio.run(main())
+```
+
+## Hooks and Checkpoints
+
+Hooks are saved by their registered name, with their kwargs, like tasks. Three things matter when hooks change the tree of a run that you save.
+
+**A node saved while it runs runs again, with its hooks.** A checkpoint or snapshot taken while a node runs saves that node as `ready`. After a restore, `resume()` runs it again from its start, so its `on_before_run` hook runs again, and its `on_after_run` hook too if the save was taken inside it. Write hooks that are safe to run twice:
+
+- `connect()` of a node that is already a child does nothing: no second edge, and `on_connect` does not run again. Without `forward=`, the edge keeps its forward settings. With `forward=`, they are checked and replaced.
+- `disconnect()` of a node that is not a child does nothing (it logs a warning).
+- `redirect(targets)` disconnects every child and connects the targets. A target that was already a child keeps its forward settings, so the same call twice gives the same tree. See [Event Callbacks](event-callbacks.md#modifying-tree-structure-dynamically).
+- Work outside the tree, such as sending a message, happens twice. Guard it yourself.
+
+**The redirect pattern restores at every step.** In the router example of [Event Callbacks](event-callbacks.md#modifying-tree-structure-dynamically), register the tasks and the hook, and give each node a `uuid`. Then a save taken before the router ran, while it ran, after its hook redirected, or after the chosen branch ran can each be restored and resumed: the chosen branch runs once, with the router's output, and the other branch never runs. A save keeps the edges as they are at that time, so a save taken after the redirect has only the edge to the chosen branch. The branch that was dropped is still saved, because the hook's kwargs refer to it.
+
+**Nodes that a hook creates must be registered too.** `validate()` checks the tree before the run, so it cannot see a node that a hook creates later. If the coroutine (or a hook) of that node is not registered, the next checkpoint cannot be saved. Then Grafo:
+
+- records the `UnserializableNodeError` in `ex.errors`, with no node, and logs `Checkpoint failed: ...`;
+- adds a `checkpoint_failed` event with `data={"type": ..., "message": ...}`;
+- stops the tree like a node error, so the run ends `failed`.
+
+The same happens when your `on_checkpoint` function raises: the event's `type` is then the class name of its exception, for example `OSError`. Grafo tries the save at the end of the run too, so a save that still fails then adds a second `checkpoint_failed` event.
+
+```python
+import asyncio
+
+import grafo
+from grafo import Node, RunState, TreeExecutor
+
+
+@grafo.task("hook_demo_root")
+async def hook_demo_root() -> str:
+    return "root"
+
+
+async def hook_demo_extra() -> str:  # not registered
+    return "extra"
+
+
+@grafo.hook("hook_demo_grow")
+async def hook_demo_grow(parent: Node) -> None:
+    await parent.connect(Node(hook_demo_extra, uuid="extra"))
+
+
+async def save(state: RunState) -> None:
+    pass
+
+
+async def main() -> None:
+    root = Node(hook_demo_root, uuid="root")
+    root.on_after_run = (hook_demo_grow, {"parent": root})
+    ex = TreeExecutor(roots=[root], on_checkpoint=save)
+    await ex.run()  # validate() passes: the node "extra" does not exist yet
+
+    print(ex.status.value)  # -> failed
+    print([event.type for event in ex.events])
+    # -> ['run_started', 'node_started', 'node_finished', 'checkpoint_failed', 'failed', 'checkpoint_failed']
+    failed = next(event for event in ex.events if event.type == "checkpoint_failed")
+    print(failed.data["type"])  # -> UnserializableNodeError
+    print(failed.data["message"])
+    # -> Cannot save node 'extra', coroutine: hook_demo_extra is not registered in the task registry; register it with @grafo.task.
 
 
 asyncio.run(main())
@@ -730,6 +859,8 @@ This is `ex.snapshot().to_dict()` for a two-node run that paused at its second n
 - `nodes` maps each uuid to its task name, status, run count, level, timeout, kwargs, output, runtime and hooks.
 - `edges` lists each parent → child link, with the `forward` parameter and the `on_before_forward` hook.
 - `{"$node": "<uuid>"}` stands for a reference to a `Node`. `{"$codec": ...}` holds a value that the codec encoded.
+- `{"$output_of": "<uuid>"}` stands for `lambda: node.output`, and `{"$lambda": {"reads": [...]}}` for a lambda that read nodes before they finished. See [Lambdas in a saved run](#lambdas-in-a-saved-run).
+- A dict whose only key is `$node`, `$codec`, `$output_of` or `$lambda` is reserved: a save refuses such a dict in your own data.
 - All times are UTC ISO 8601 strings that end in `Z`.
 
 ## The Event Log and `summary()`
@@ -742,6 +873,7 @@ This is `ex.snapshot().to_dict()` for a two-node run that paused at its second n
 | `node_started` | `None` |
 | `node_finished` | `{"runtime": float}` |
 | `node_failed` | `{"type": str, "message": str}` |
+| `checkpoint_failed` | `{"type": str, "message": str}` (see [Hooks and Checkpoints](#hooks-and-checkpoints)) |
 | `pause_requested` | `{"by": "host"}` or `{"by": <node uuid>}` |
 | `paused` | `None` |
 | `resumed` | `None` |
@@ -815,7 +947,7 @@ asyncio.run(main())
 `ex.validate(codec=None)` checks the tree before any node runs. It raises one `ValidationError` whose `.problems` lists every problem it found:
 
 - a coroutine or hook that is not registered;
-- a kwarg (or a hook kwarg) that cannot be encoded;
+- a kwarg (or a hook kwarg) that cannot be encoded, including a lambda that raises or returns a function. A lambda that reads a node that has not finished is not a problem: it is saved as a marker (see [Lambdas in a saved run](#lambdas-in-a-saved-run));
 - a forward target that would fail: the child already has a kwarg of that name, or its coroutine has no such parameter.
 
 ```python
@@ -853,7 +985,7 @@ asyncio.run(main())
 `validate()` checks the tree as it is now. It cannot see:
 
 - outputs that the nodes have not produced yet;
-- nodes that hooks connect later;
+- nodes that hooks create or connect later (an unregistered one fails the next checkpoint; see [Hooks and Checkpoints](#hooks-and-checkpoints));
 - `Node.AUTO` forwarding that only resolves at run time.
 
 Those still fail the run when they happen. Grafo has no dry-run mode: to test a flow, run it with fake coroutines.
@@ -1239,7 +1371,7 @@ Grafo also logs a warning, "Node total has no expected type", for each restored 
 | Node status, run count, level, timeout and runtime | Kept. A node that was `running` comes back as `ready`. |
 | Node results (`output`, `aggregated_output`) and kwargs, including forwarded inputs | Kept, as JSON or through your codec. |
 | A `Node` inside kwargs or hook kwargs | Kept as a reference, and turned back into the restored node. |
-| A lambda (or plain function) in kwargs or hook kwargs | Not kept as a function. It is called at every save. For a `done` node its value is kept. For a node that has not finished, only a returned `Node` is kept (as a reference); any other value makes the save fail. |
+| A lambda (or plain function) in kwargs, hook kwargs or `on_before_forward` kwargs | Not kept as a function. It is called at every save. `lambda: a.output` (the exact output of one node) is kept as a reference and reads the output again after a restore. A lambda whose reads are all `done` nodes keeps its value. A lambda that read a node before it finished is kept as a marker, which `restore()` refuses in a node that will still run. Reads of anything other than `output` and `aggregated_output` are not tracked. See [Lambdas in a saved run](#lambdas-in-a-saved-run). |
 | Values with no JSON form (datetimes, your own classes) | Kept only with a codec. Without one, `snapshot()` raises `UnserializableValueError`. |
 | Hooks (`on_connect`, `on_disconnect`, `on_before_run`, `on_after_run`, `on_before_forward`) | Kept by registered name, with their kwargs. Unregistered hooks cannot be saved. |
 | Run status, run id, description, event log and `summary()` | Kept. The log keeps growing after `resume()`. |
@@ -1255,7 +1387,9 @@ Grafo also logs a warning, "Node total has no expected type", for each restored 
 |---|---|
 | `UnserializableNodeError` from `snapshot()` | `Cannot save node 'plain', coroutine: plain is not registered in the task registry; register it with @grafo.task.` |
 | `UnserializableValueError` from `snapshot()` | `Cannot save node 'dated', kwargs: Cannot encode value at $['when']: type 'datetime' is not JSON; a codec is needed to save it.` |
-| `UnserializableValueError` from `snapshot()`, for a lambda of a node that has not finished | `Cannot save node 'b', kwargs: the lambda at $['value'] runs when the node runs, so its value cannot be saved before then; forward the value with connect(..., forward=...) instead.` |
+| `UnserializableValueError` from `snapshot()`, for a lambda that raised without reading an unfinished node | `Cannot save node 'b', kwargs: Cannot encode value at $['value']: the lambda raised ZeroDivisionError: division by zero` |
+| `PendingLambdaError` from `restore()`, for a lambda saved before the node it read finished | `Cannot restore node 'b', kwargs: the lambda at $['value'] read node(s) 'a' before they finished, so it cannot be rebuilt from a save taken before then. Forward the value with connect(..., forward=...), use the exact form lambda: other.output, or restore a save taken after 'a' finished.` |
+| A `checkpoint_failed` event (nothing is raised; the run ends `failed`) | `data={"type": "UnserializableNodeError", "message": "Cannot save node 'extra', coroutine: hook_demo_extra is not registered in the task registry; register it with @grafo.task."}` |
 | `ValidationError` from `validate()`, or from `run()`, `yielding()` and `resume()` when `on_checkpoint` is set | `Run 'orders-report' is not valid: 2 problem(s) found.` followed by one line per problem. No node runs. |
 | `UnsupportedSchemaError` from `RunState.from_dict()` | `Unsupported run schema 'grafo.run/2'; expected 'grafo.run/1'.` |
 | `UnregisteredTaskError` from `restore()` | `Cannot restore node 'ok', coroutine: 'gone' is not registered in the task registry` |

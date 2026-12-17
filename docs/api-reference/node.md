@@ -234,6 +234,8 @@ async def transform(data: str):
 await parent.connect(child, forward="data", on_before_forward=transform)
 ```
 
+Connecting a node that is already a child adds no second edge and does not run `on_connect` again, so a hook that runs twice can call it safely. Without `forward`, the edge keeps its forward settings; with `forward`, they are checked and replaced.
+
 ### disconnect
 
 ```python
@@ -275,6 +277,8 @@ async def redirect(self, targets: list[Node]) -> None:
 await parent.redirect([new_a, new_b, new_c])
 # Current children: [new_a, new_b, new_c]
 ```
+
+A target that was already a child keeps its forward settings (the forward name and `on_before_forward`). A new target gets none; call `connect(target, forward=...)` to forward into it.
 
 ### run
 
