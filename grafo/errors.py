@@ -19,13 +19,31 @@ class NotAsyncCallableError(Exception):
 class ForwardingOverrideError(Exception):
     """
     Exception raised when a node attempts to forward its output to a child that already has an argument with the same name.
+
+    `node` and `slot` are set when `TreeExecutor.validate()` reports it: the uuid of the parent node and the edge, for example `forward['b']`. Otherwise they are None.
     """
+
+    def __init__(
+        self, message: str, *, node: str | None = None, slot: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.node = node
+        self.slot = slot
 
 
 class ForwardingParameterError(Exception):
     """
     Exception raised when a node attempts to forward its output into a parameter that the child cannot accept.
+
+    `node` and `slot` are set when `TreeExecutor.validate()` reports it: the uuid of the parent node and the edge, for example `forward['b']`. Otherwise they are None.
     """
+
+    def __init__(
+        self, message: str, *, node: str | None = None, slot: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.node = node
+        self.slot = slot
 
 
 class AutoForwardError(Exception):
@@ -131,3 +149,15 @@ class RunStatusError(RuntimeError):
     def __init__(self, message: str, *, status: "RunStatus") -> None:
         super().__init__(message)
         self.status = status
+
+
+class ValidationError(Exception):
+    """
+    Exception raised by `TreeExecutor.validate()`, and by `run()`, `yielding()` and `resume()` when `on_checkpoint` is set, when the tree has problems that would make a checkpoint or a forward fail.
+
+    `problems` holds every problem found, at least one, in the order they were found. Each is the exception the failing operation would raise (`UnserializableNodeError`, `UnserializableValueError`, `ForwardingOverrideError` or `ForwardingParameterError`), with `node` (a uuid) and `slot` set.
+    """
+
+    def __init__(self, message: str, *, problems: list[Exception]) -> None:
+        super().__init__(message)
+        self.problems = problems

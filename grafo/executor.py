@@ -5,7 +5,7 @@ import inspect
 import time
 import traceback
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Generic, TypeVar
@@ -16,12 +16,15 @@ from grafo._internal.encoding import Codec, decode, encode
 
 from .components import Chunk, Node
 from .errors import (
+    ForwardingOverrideError,
+    ForwardingParameterError,
     Pause,
     RestoredError,
     RunStatusError,
     UnregisteredTaskError,
     UnserializableNodeError,
     UnserializableValueError,
+    ValidationError,
 )
 from .registry import HookRegistry, TaskRegistry
 from .state import (
@@ -45,6 +48,48 @@ _TERMINAL_EVENTS = ("completed", "failed", "cancelled")
 def _label(fn: Any) -> str:
     """A function's `__qualname__`, or its repr when it has none."""
     return getattr(fn, "__qualname__", None) or repr(fn)
+
+
+def _unregistered_task_error(uuid: str, coroutine: Any) -> UnserializableNodeError:
+    """The error for node `uuid` whose coroutine is not in TaskRegistry."""
+    return UnserializableNodeError(
+        f"Cannot save node {uuid!r}, coroutine: {_label(coroutine)} is "
+        f"not registered in the task registry; register it with @grafo.task.",
+        node=uuid,
+        slot="coroutine",
+    )
+
+
+def _unregistered_hook_error(
+    uuid: str, slot: str, callback: Any
+) -> UnserializableNodeError:
+    """The error for hook `slot` of node `uuid` when HookRegistry lacks it."""
+    return UnserializableNodeError(
+        f"Cannot save node {uuid!r}, {slot}: {_label(callback)} is not "
+        f"registered in the hook registry; register it with @grafo.hook.",
+        node=uuid,
+        slot=slot,
+    )
+
+
+def _duplicate_uuid_error(uuid: str) -> UnserializableNodeError:
+    """The error for two different nodes that share the uuid `uuid`."""
+    return UnserializableNodeError(
+        f"Cannot save node {uuid!r}, uuid: two different "
+        f"nodes share the uuid {uuid!r}.",
+        node=uuid,
+        slot="uuid",
+    )
+
+
+def _output_of(node: Node) -> Any:
+    """
+    The output a save stores: the chunk list for an async generator
+    coroutine, else the return value.
+    """
+    if inspect.isasyncgenfunction(node.coroutine):
+        return node._aggregated_output
+    return node._output
 
 
 def _save_value(
@@ -82,12 +127,7 @@ def _save_hook(
     try:
         name = HookRegistry.name_of(callback)
     except UnregisteredTaskError as exc:
-        raise UnserializableNodeError(
-            f"Cannot save node {uuid!r}, {slot}: {_label(callback)} is not "
-            f"registered in the hook registry; register it with @grafo.hook.",
-            node=uuid,
-            slot=slot,
-        ) from exc
+        raise _unregistered_hook_error(uuid, slot, callback) from exc
     kwargs = _save_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found)
     return HookState(hook=name, kwargs=kwargs)
 
@@ -104,18 +144,9 @@ def _save_node(
     try:
         task_name = TaskRegistry.name_of(node.coroutine)
     except UnregisteredTaskError as exc:
-        raise UnserializableNodeError(
-            f"Cannot save node {uuid!r}, coroutine: {_label(node.coroutine)} is "
-            f"not registered in the task registry; register it with @grafo.task.",
-            node=uuid,
-            slot="coroutine",
-        ) from exc
+        raise _unregistered_task_error(uuid, node.coroutine) from exc
     kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found)
-    if inspect.isasyncgenfunction(node.coroutine):
-        output = node._aggregated_output
-    else:
-        output = node._output
-    saved_output = _save_value(uuid, "output", output, codec, found)
+    saved_output = _save_value(uuid, "output", _output_of(node), codec, found)
     hooks = {
         slot: _save_hook(uuid, slot, getattr(node, slot), codec, found)
         for slot in _NODE_HOOK_SLOTS
@@ -151,6 +182,114 @@ def _save_node(
         **hooks,
     )
     return state, edges
+
+
+def _check_value(
+    uuid: str,
+    slot: str,
+    value: Any,
+    codec: Codec | None,
+    found: list[Node],
+    problems: list[Exception],
+) -> None:
+    """
+    `_save_value()` that appends its UnserializableValueError to `problems`
+    instead of raising. Nodes met before a failing path stay in `found`.
+    """
+    try:
+        _save_value(uuid, slot, value, codec, found)
+    except UnserializableValueError as exc:
+        problems.append(exc)
+
+
+def _check_hook(
+    uuid: str,
+    slot: str,
+    prop: tuple[Callable[..., Any], dict[str, Any] | None] | None,
+    codec: Codec | None,
+    found: list[Node],
+    problems: list[Exception],
+) -> None:
+    """
+    Checks one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or
+    nothing when it is None: the callback is registered (slot `slot`) and
+    the fixed kwargs can be encoded (slot `<slot>.kwargs`). Both are checked.
+    """
+    if prop is None:
+        return
+    callback, fixed_kwargs = prop
+    try:
+        HookRegistry.name_of(callback)
+    except UnregisteredTaskError:
+        problems.append(_unregistered_hook_error(uuid, slot, callback))
+    _check_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems)
+
+
+def _check_forward(
+    parent: Node,
+    child: Node,
+    name: str,
+    ran: set[str | None],
+    problems: list[Exception],
+) -> None:
+    """
+    Checks that `parent` can forward its output into `child` as `name`: no
+    kwarg of `child` already has that name (only when `parent` never started,
+    so `ran` does not hold its uuid), and `child`'s coroutine accepts it.
+    """
+    uuid = parent.uuid
+    slot = f"forward[{child.uuid!r}]"
+    if name in child.kwargs and uuid not in ran:
+        problems.append(
+            ForwardingOverrideError(
+                f"Cannot run node {uuid!r}, {slot}: node {child.uuid!r} already "
+                f"has a kwarg {name!r}, so the forwarded output would override it.",
+                node=uuid,
+                slot=slot,
+            )
+        )
+    try:
+        child._validate_forward_param_name(name)
+    except ForwardingParameterError:
+        problems.append(
+            ForwardingParameterError(
+                f"Cannot run node {uuid!r}, {slot}: {_label(child.coroutine)} of "
+                f"node {child.uuid!r} has no parameter {name!r}.",
+                node=uuid,
+                slot=slot,
+            )
+        )
+
+
+def _check_node(
+    node: Node,
+    codec: Codec | None,
+    found: list[Node],
+    ran: set[str | None],
+    problems: list[Exception],
+) -> None:
+    """
+    Checks one node slot by slot, in the order `_save_node()` saves them,
+    and then each forward edge. Appends every problem to `problems` and
+    each Node met while encoding to `found`.
+    """
+    uuid = node.uuid
+    try:
+        TaskRegistry.name_of(node.coroutine)
+    except UnregisteredTaskError:
+        problems.append(_unregistered_task_error(uuid, node.coroutine))
+    _check_value(uuid, "kwargs", node.kwargs, codec, found, problems)
+    _check_value(uuid, "output", _output_of(node), codec, found, problems)
+    for slot in _NODE_HOOK_SLOTS:
+        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems)
+    for child in node.children:
+        target = node._forward_map.get(child.uuid)
+        if target is None:
+            continue
+        name, prop = target
+        slot = f"on_before_forward[{child.uuid!r}]"
+        _check_hook(uuid, slot, prop, codec, found, problems)
+        _check_forward(node, child, name, ran, problems)
 
 
 def _save_error(error: Exception, node: str | None) -> ErrorState:
@@ -372,6 +511,15 @@ def _clear_forwarded(node: Node) -> None:
             child.kwargs.pop(target[0], None)
 
 
+def _check_on_checkpoint(value: Any) -> None:
+    """Raises TypeError when `value` is neither None nor callable."""
+    if value is not None and not callable(value):
+        raise TypeError(
+            "on_checkpoint must be an async callable or None, "
+            f"got {type(value).__name__}"
+        )
+
+
 class TreeExecutor(Generic[N]):
     """
     Processes a tree of nodes concurrently. Rules:
@@ -388,6 +536,14 @@ class TreeExecutor(Generic[N]):
             time as a timezone-aware datetime. Defaults to
             `datetime.now(timezone.utc)`. The executor reads wall-clock time only
             through it, converted to UTC. It is not called at construction.
+        on_checkpoint: Optional; an async callable that takes a `RunState`.
+            It is awaited with a new `snapshot()` after every `node_finished`
+            and `node_failed` event and once when the run ends; two calls
+            never overlap, and a slow save slows the tree. An exception from
+            it is recorded in `errors` and fails the run like a node error.
+            When it is set, `run()`, `yielding()` and `resume()` first call
+            `validate()`, so a tree that a checkpoint cannot save fails with
+            `ValidationError` before any node starts.
     """
 
     def __init__(
@@ -396,11 +552,14 @@ class TreeExecutor(Generic[N]):
         description: str | None = "",
         roots: list[Node] | None = None,
         clock: Callable[[], datetime] | None = None,
+        on_checkpoint: Callable[[RunState], Awaitable[Any]] | None = None,
     ):
+        _check_on_checkpoint(on_checkpoint)
         self._uuid = uuid or str(uuid4())
         self._description = description
         self._roots = roots or []
         self._clock = clock
+        self._on_checkpoint = on_checkpoint
 
         self._workers = []
         self._busy = 0  # ? REASON: workers currently inside node.run(), never removable
@@ -424,6 +583,12 @@ class TreeExecutor(Generic[N]):
         # ? REASON: len(errors) when the latest resume() started. Errors before
         # it are history, so only errors past this mark make a run FAILED.
         self._errors_at_resume = 0
+        # ? REASON: on_checkpoint calls never overlap. Not `_lock` (the
+        # worker-pool lock), so a hook that stops the tree cannot deadlock.
+        self._checkpoint_lock = asyncio.Lock()
+        # ? REASON: restore() built this executor from a state saved while the
+        # run was RUNNING (a crash save). resume() accepts it once.
+        self._restored_running = False
 
     def __repr__(self):
         expression = (
@@ -562,12 +727,7 @@ class TreeExecutor(Generic[N]):
             known = saved.get(node.uuid)
             if known is not None:
                 if known is not node:
-                    raise UnserializableNodeError(
-                        f"Cannot save node {node.uuid!r}, uuid: two different "
-                        f"nodes share the uuid {node.uuid!r}.",
-                        node=node.uuid,
-                        slot="uuid",
-                    )
+                    raise _duplicate_uuid_error(node.uuid)
                 continue
             found: list[Node] = []
             nodes[node.uuid], node_edges = _save_node(node, codec, found)
@@ -588,6 +748,58 @@ class TreeExecutor(Generic[N]):
             events=self.events,
         )
 
+    def validate(self, codec: Codec | None = None) -> None:
+        """
+        Checks, now, that a checkpoint could save the whole run and that
+        every stored forward target works, and reports every problem at
+        once. Visits the same nodes as `snapshot()`, in the same order.
+        Changes nothing, appends no event, never calls the clock or
+        `on_checkpoint`, and works in every status, also during a run.
+
+        For each node it checks: no other node has its uuid; its coroutine
+        and hooks are registered; its kwargs, output and hook kwargs can be
+        encoded with `codec`; for each forward edge, the child has no kwarg
+        of the forward name (unless this node already started once, see
+        `events`) and the child's coroutine accepts it.
+
+        Like `snapshot()`, it calls each lambda in a visited node's kwargs or
+        hook kwargs once per call.
+
+        It checks the tree as it is when called. It cannot see what the run
+        will produce: an output that cannot be encoded, a hook that connects
+        a node whose coroutine is not registered, or a hook that connects
+        with a `Node.AUTO` that does not resolve. Those still fail the run
+        at the checkpoint or at the forward.
+
+        Raises:
+            ValidationError: one or more problems; `problems` lists them all.
+        """
+        problems: list[Exception] = []
+        ran = {event.node for event in self._events if event.type == "node_started"}
+        seen: dict[str, Node] = {}
+        reported: set[int] = set()  # ? REASON: each duplicate node reported once
+        queue: deque[Node] = deque(self._roots)
+        while queue:
+            node = queue.popleft()
+            known = seen.get(node.uuid)
+            if known is not None:
+                if known is not node and id(node) not in reported:
+                    reported.add(id(node))
+                    problems.append(_duplicate_uuid_error(node.uuid))
+                continue
+            seen[node.uuid] = node
+            found: list[Node] = []
+            _check_node(node, codec, found, ran, problems)
+            queue.extend(node.children)
+            queue.extend(found)
+        if problems:
+            lines = "".join(f"\n- {problem}" for problem in problems)
+            raise ValidationError(
+                f"Run {self.name!r} is not valid: {len(problems)} problem(s) "
+                f"found.{lines}",
+                problems=problems,
+            )
+
     @classmethod
     def restore(
         cls,
@@ -595,6 +807,7 @@ class TreeExecutor(Generic[N]):
         *,
         codec: Codec | None = None,
         clock: Callable[[], datetime] | None = None,
+        on_checkpoint: Callable[[RunState], Awaitable[Any]] | None = None,
     ) -> "TreeExecutor":
         """
         Builds a new executor that holds the run saved in `state`: the same
@@ -607,14 +820,19 @@ class TreeExecutor(Generic[N]):
         `HookRegistry`. `codec` decodes `{"$codec": ...}` values; it is not
         stored. `clock` becomes the new executor's clock. A node saved as
         `running` is restored as `ready`. Each saved error becomes a
-        `RestoredError`.
+        `RestoredError`. `on_checkpoint` becomes the new executor's hook; it
+        is not stored in `state` and `restore()` never calls it. A state
+        saved with status `running` (a crash save) can be resumed once with
+        `resume()`.
 
         Raises:
+            TypeError: `on_checkpoint` is neither None nor callable.
             ValueError: a root or an edge end is not in `state.nodes`.
             UnregisteredTaskError: a task or hook name is not registered.
             UnserializableValueError: a value cannot be decoded; `node` and
                 `slot` say where it is.
         """
+        _check_on_checkpoint(on_checkpoint)
         _check_structure(state)
         nodes: dict[str, Node] = {}
         for uuid, saved in state.nodes.items():
@@ -628,8 +846,10 @@ class TreeExecutor(Generic[N]):
             description=state.description,
             roots=[nodes[uuid] for uuid in state.roots],
             clock=clock,
+            on_checkpoint=on_checkpoint,
         )
         executor._status = RunStatus(state.status)
+        executor._restored_running = executor._status is RunStatus.RUNNING
         for saved_error in state.errors:
             error = RestoredError(
                 saved_error.message,
@@ -724,57 +944,72 @@ class TreeExecutor(Generic[N]):
             self._busy += 1
             node.status = NodeStatus.RUNNING
             node.runs += 1
+            finished = False
+            paused = False
             try:
-                self.__log("node_started", node.uuid)
-                # Run the node
-                logger.info(
-                    f"{'|   ' * node.metadata.level}\033[4m\033[93mRunning\033[0m {node}"
-                )
-                if inspect.isasyncgenfunction(node.coroutine):
-                    async for result in node.run_yielding():
-                        self._output.append(result)
-                else:
-                    await node.run()
-                    self._output.append(node)
-                node.status = NodeStatus.DONE
-                self.__log(
-                    "node_finished", node.uuid, {"runtime": node.metadata.runtime}
-                )
+                try:
+                    self.__log("node_started", node.uuid)
+                    # Run the node
+                    logger.info(
+                        f"{'|   ' * node.metadata.level}\033[4m\033[93mRunning\033[0m {node}"
+                    )
+                    if inspect.isasyncgenfunction(node.coroutine):
+                        async for result in node.run_yielding():
+                            self._output.append(result)
+                    else:
+                        await node.run()
+                        self._output.append(node)
+                    node.status = NodeStatus.DONE
+                    self.__log(
+                        "node_finished", node.uuid, {"runtime": node.metadata.runtime}
+                    )
+                    finished = True
+                except Pause:
+                    # ? REASON: control flow, not an error. The node is not done: it
+                    # goes back to READY with no result and runs again on resume().
+                    node.status = NodeStatus.READY
+                    self.__request_pause(node.uuid)
+                    self._stop.set()  # ? REASON: also when already PAUSING or CANCELLED
+                    paused = True
+                    logger.info(
+                        f"{'|   ' * node.metadata.level}\033[4m\033[93mPaused\033[0m by {node}"
+                    )
+                except Exception as e:  # noqa: BLE001 - isolate failing node coroutines; errors are recorded in executor.errors
+                    node.status = NodeStatus.FAILED
+                    self.__log(
+                        "node_failed",
+                        node.uuid,
+                        {"type": type(e).__name__, "message": str(e)},
+                    )
+                    self._errors.append(e)
+                    self._error_nodes.append((e, node.uuid))
+                    logger.error(
+                        f"{'|   ' * (node.metadata.level - 1) + ('|---' if node.metadata.level > 0 else '')}\033[4;31mError\033[0m on {node}: {e}",
+                        exc_info=True,
+                    )
+                    self._stop.set()
 
-                # Enqueue children only when all of each child's parents have completed
-                for child in node.children:
-                    if self._stop.is_set():
-                        break
-                    if child not in self._enqueued_nodes and all(
-                        e.is_set() for e in child._parent_events
-                    ):
-                        self.__enqueue(child)
-                logger.info(
-                    f"{'|   ' * (node.metadata.level - 1) + ('|   ' if node.metadata.level > 0 else '')}\033[92m\033[4mCompleted\033[0m {node} in {node.metadata.runtime} seconds"
-                )
-            except Pause:
-                # ? REASON: control flow, not an error. The node is not done: it
-                # goes back to READY with no result and runs again on resume().
-                node.status = NodeStatus.READY
-                self.__request_pause(node.uuid)
-                self._stop.set()  # ? REASON: also when already PAUSING or CANCELLED
-                logger.info(
-                    f"{'|   ' * node.metadata.level}\033[4m\033[93mPaused\033[0m by {node}"
-                )
-            except Exception as e:  # noqa: BLE001 - isolate failing node coroutines; errors are recorded in executor.errors
-                node.status = NodeStatus.FAILED
-                self.__log(
-                    "node_failed",
-                    node.uuid,
-                    {"type": type(e).__name__, "message": str(e)},
-                )
-                self._errors.append(e)
-                self._error_nodes.append((e, node.uuid))
-                logger.error(
-                    f"{'|   ' * (node.metadata.level - 1) + ('|---' if node.metadata.level > 0 else '')}\033[4;31mError\033[0m on {node}: {e}",
-                    exc_info=True,
-                )
-                self._stop.set()
+                # ? REASON: outside the node's try, so a failing save is not a
+                # node failure; while this worker is still busy, so queue.join()
+                # cannot return during the call; and before any child is
+                # queued, so a failing save stops the tree before a child starts.
+                # A node that raised Pause logged neither node_finished nor
+                # node_failed, so it gets no call here; the run's end saves it.
+                if not paused:
+                    await self.__checkpoint()
+
+                if finished:
+                    # Enqueue children only when all of each child's parents have completed
+                    for child in node.children:
+                        if self._stop.is_set():
+                            break
+                        if child not in self._enqueued_nodes and all(
+                            e.is_set() for e in child._parent_events
+                        ):
+                            self.__enqueue(child)
+                    logger.info(
+                        f"{'|   ' * (node.metadata.level - 1) + ('|   ' if node.metadata.level > 0 else '')}\033[92m\033[4mCompleted\033[0m {node} in {node.metadata.runtime} seconds"
+                    )
             finally:
                 self._busy -= 1  # before adjust, so this worker already reads as idle
                 self._queue.task_done()
@@ -815,7 +1050,7 @@ class TreeExecutor(Generic[N]):
             self._status = RunStatus.RUNNING
             self.__append(at, "run_started")
 
-    def __mark_ended(self):
+    def __mark_ended(self) -> bool:
         """
         Decides the status when a run ends. A node error (or a clock error)
         recorded since the latest `resume()` gives FAILED, even after a user
@@ -823,26 +1058,73 @@ class TreeExecutor(Generic[N]):
         CANCELLED, and PAUSING becomes PAUSED with one `paused` event.
         `paused` is not terminal: `resume()` can run the run again. A
         terminal status never changes again.
+        Returns True when it appended the terminal or `paused` event.
         """
         if self._terminal_logged:
-            return
+            return False
         if self._status not in (
             RunStatus.RUNNING,
             RunStatus.PAUSING,
             RunStatus.CANCELLED,
         ):
-            return
+            return False
         at = self.__stamp()  # ? REASON: before the decision, so a clock error FAILs
         if len(self._errors) > self._errors_at_resume:
             self._status = RunStatus.FAILED
         elif self._status is RunStatus.PAUSING:
             self._status = RunStatus.PAUSED
             self.__append(at, "paused")  # ? REASON: not terminal; resume() goes on
-            return
+            return True
         elif self._status is RunStatus.RUNNING:
             self._status = RunStatus.COMPLETED
         self._terminal_logged = True
         self.__append(at, self._status.value)
+        return True
+
+    async def __checkpoint(self) -> bool:
+        """
+        Awaits `on_checkpoint` once with a new `snapshot()`, taken inside
+        `_checkpoint_lock` so calls never overlap and each call sees every
+        event the previous one saw. Does nothing without a hook.
+
+        Any Exception (from the hook, from `snapshot()`, or because the hook
+        returned something not awaitable) is recorded in `errors` with no
+        node, logged, and stops the tree like a node error. Returns False
+        when the call failed, True otherwise.
+        """
+        if self._on_checkpoint is None:
+            return True
+        async with self._checkpoint_lock:
+            try:
+                await self._on_checkpoint(self.snapshot())
+            except Exception as e:  # noqa: BLE001 - a failing save stops the tree like a node error
+                self._errors.append(e)
+                logger.error(f"Checkpoint failed: {e}", exc_info=True)
+                self._stop.set()
+                return False
+        return True
+
+    async def __end_run(self) -> None:
+        """
+        Ends a run: `__mark_ended()`, then, when it appended the terminal
+        or `paused` event, the final `on_checkpoint` call. If that call
+        fails, a COMPLETED, CANCELLED or PAUSED run becomes FAILED with one
+        more `failed` event (the hook already saw the earlier event); the
+        hook is not called again.
+        """
+        if not self.__mark_ended():
+            return
+        if await self.__checkpoint():
+            return
+        if self._status in (
+            RunStatus.COMPLETED,
+            RunStatus.CANCELLED,
+            RunStatus.PAUSED,
+        ):
+            at = self.__stamp()
+            self._status = RunStatus.FAILED
+            self._terminal_logged = True
+            self.__append(at, RunStatus.FAILED.value)
 
     def pause(self) -> None:
         """
@@ -898,7 +1180,13 @@ class TreeExecutor(Generic[N]):
     async def run(self) -> list[Node[N] | Chunk[N]]:
         """C = TypeVar("C")
         Runs the tree with the specified number of workers.
+
+        Raises:
+            ValidationError: `on_checkpoint` is set and `validate()` found a
+                problem. Raised before any node starts; nothing changes.
         """
+        if self._on_checkpoint is not None:
+            self.validate()
         levels = []
         for root in self._roots:
             levels.append(root.metadata.level)
@@ -924,7 +1212,7 @@ class TreeExecutor(Generic[N]):
         await self._queue.join()
         await self.__shutdown()
         await asyncio.gather(*self._workers, return_exceptions=True)
-        self.__mark_ended()
+        await self.__end_run()
 
         end_time = time.perf_counter()
         logger.info(
@@ -937,7 +1225,9 @@ class TreeExecutor(Generic[N]):
         Runs a FAILED or PAUSED run again from where it stopped, on this
         executor or on one built by `restore()`, and returns a new list with
         the results produced during this call only (`[]` when no node is
-        ready).
+        ready). After a crash, an executor that `restore()` built from a
+        state saved while the run was `running` (for example by
+        `on_checkpoint`) can be resumed once too.
 
         The nodes to run are worked out from the graph and the event log:
         failed nodes, nodes whose last run started and did not finish, roots
@@ -949,21 +1239,30 @@ class TreeExecutor(Generic[N]):
         is recorded during this call; earlier errors stay in `errors`.
 
         Raises:
-            RunStatusError: the status is not FAILED or PAUSED. Nothing changes.
+            RunStatusError: the status is not FAILED or PAUSED, and this is
+                not an executor that `restore()` built from a `running` state
+                and that no `resume()` has started on yet. Nothing changes.
+            ValidationError: `on_checkpoint` is set and `validate()` found a
+                problem. Checked after the status; nothing changes, so a
+                crash save can still be resumed once the problem is fixed.
             TypeError: the clock did not return a `datetime.datetime`.
             ValueError: the clock returned a naive datetime.
             Any error the clock raises. On a clock error nothing changes.
         """
         status = self._status
-        if status not in (RunStatus.FAILED, RunStatus.PAUSED):
+        crash_save = status is RunStatus.RUNNING and self._restored_running
+        if status not in (RunStatus.FAILED, RunStatus.PAUSED) and not crash_save:
             raise RunStatusError(
                 f"Cannot resume run {self.name!r}: its status is {status.value!r}; "
                 f"only 'failed' and 'paused' runs can be resumed.",
                 status=status,
             )
+        if self._on_checkpoint is not None:
+            self.validate()
         # ? REASON: read the clock before anything changes, so a failing clock
         # leaves the executor untouched.
         resumed_at = self._now()
+        self._restored_running = False  # ? REASON: a crash save resumes once
         ready = _ready_nodes(self._roots, self._events)
         ran_before = {e.node for e in self._events if e.type == "node_started"}
 
@@ -974,6 +1273,9 @@ class TreeExecutor(Generic[N]):
         self._busy = 0
         self._enqueued_nodes = set()
         self._queue = asyncio.Queue()
+        # ? REASON: a lock that made a call wait is bound to that event loop;
+        # resume() may run in a new one (a new asyncio.run()).
+        self._checkpoint_lock = asyncio.Lock()
         self._errors_at_resume = len(self._errors)
         self._output = []
 
@@ -990,7 +1292,7 @@ class TreeExecutor(Generic[N]):
         await self._queue.join()
         await self.__shutdown()
         await asyncio.gather(*self._workers, return_exceptions=True)
-        self.__mark_ended()
+        await self.__end_run()
         return self._output
 
     async def yielding(
@@ -999,7 +1301,14 @@ class TreeExecutor(Generic[N]):
     ) -> AsyncGenerator[Node[N] | Chunk[N], None]:
         """
         Runs the tree with the specified number of workers and yields results as they are set.
+
+        Raises:
+            ValidationError: `on_checkpoint` is set and `validate()` found a
+                problem. Raised by the first `__anext__()`, before any node
+                starts; nothing changes.
         """
+        if self._on_checkpoint is not None:
+            self.validate()
         levels = []
         for root in self._roots:
             levels.append(root.metadata.level)
@@ -1036,7 +1345,7 @@ class TreeExecutor(Generic[N]):
         # ? REASON: Yield any remaining results safely
         while self._output:
             yield self._output.pop(0)
-        self.__mark_ended()
+        await self.__end_run()
 
         end_time = time.perf_counter()
         logger.info(
