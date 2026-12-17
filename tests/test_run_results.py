@@ -152,3 +152,52 @@ async def test_results_returns_a_new_list_each_time():
     assert first is not executor.results
     first.append("x")
     assert executor.results == [a]
+
+
+# --- yielding() -----------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_yielding_leaves_the_list_full():
+    a = Node(returns("a"), uuid="a", timeout=5)
+    y = Node(counts("y", 2), uuid="y", timeout=5)
+    await chain(a, y)
+    executor = TreeExecutor(roots=[a])
+
+    seen = await drain(executor)
+
+    assert shape(seen) == [
+        ("node", "a", "a"),
+        ("chunk", "y", "y-0"),
+        ("chunk", "y", "y-1"),
+    ]
+    assert executor.results == seen
+
+
+@pytest.mark.asyncio
+async def test_yielding_again_starts_from_the_first_result():
+    """A new `yielding()` call reads the list from its start. On a failed run
+    no node runs again (that is `resume()`), so it yields the earlier
+    results only."""
+    state = {"stop": True}
+    a = Node(returns("a"), uuid="a", timeout=5)
+    f = Node(fails_once("f", state), uuid="f", timeout=5)
+    await chain(a, f)
+    executor = TreeExecutor(roots=[a])
+    assert await drain(executor) == [a]
+    assert executor.status is RunStatus.FAILED
+
+    assert await drain(executor) == [a]
+    assert executor.results == [a]
+
+
+@pytest.mark.asyncio
+async def test_yielding_still_ends_when_the_run_pauses():
+    state = {"stop": True}
+    a = Node(returns("a"), uuid="a", timeout=5)
+    p = Node(pauses_once("p", state), uuid="p", timeout=5)
+    await chain(a, p)
+    executor = TreeExecutor(roots=[a])
+
+    assert await drain(executor) == [a]
+    assert executor.status is RunStatus.PAUSED

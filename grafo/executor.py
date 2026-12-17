@@ -1602,11 +1602,15 @@ class TreeExecutor(Generic[N]):
         start_time = time.perf_counter()
 
         self._in_call = True
+        # ? REASON: walk the list with a local index and never take items out,
+        # so the list keeps every result of the run.
+        index = 0
         try:
-            while len(self._enqueued_nodes) > 0 or self._output:
-                while self._output:
-                    yield self._output.pop(0)
-                if self._stop.is_set() and not self._output:
+            while len(self._enqueued_nodes) > 0 or index < len(self._output):
+                while index < len(self._output):
+                    index += 1
+                    yield self._output[index - 1]
+                if self._stop.is_set() and index >= len(self._output):
                     break
                 await asyncio.sleep(latency)  # ? REASON: prevent busy-waiting
 
@@ -1615,8 +1619,9 @@ class TreeExecutor(Generic[N]):
             await asyncio.gather(*self._workers, return_exceptions=True)
 
             # ? REASON: Yield any remaining results safely
-            while self._output:
-                yield self._output.pop(0)
+            while index < len(self._output):
+                index += 1
+                yield self._output[index - 1]
             await self.__end_run()
         except asyncio.CancelledError:
             self.__cancelled()
