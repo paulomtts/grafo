@@ -24,7 +24,7 @@ The run moves through these `RunStatus` values (see [status](../api-reference/ex
 
 ## Register Tasks and Hooks
 
-A saved run cannot hold Python functions. Grafo saves each node coroutine (a **task**) and each hook by a name instead. You give the name with a decorator:
+A saved run cannot hold Python functions. Grafo saves each node coroutine (a **task**) and each hook by a name instead. You give the name with a decorator, or you let Grafo use the function's module and name (see [Automatic names with `auto_register`](#automatic-names-with-auto_register)):
 
 - `@grafo.task("name")` registers a coroutine under `"name"`.
 - `@grafo.task` and `@grafo.task()` use the function's own name.
@@ -62,14 +62,185 @@ print(grafo.HookRegistry.get("log_done") is log_done)  # -> True
 
 The rules:
 
-- Every coroutine and every hook in a tree that you save must be registered.
+- Every coroutine and every hook in a tree that you save must be registered (by you, or by `auto_register`).
 - Registering the same function under the same name again does nothing. A name that another function already has, or a second name for one function, raises `ValueError`.
 - A new definition of the same module-level function (same module and same qualified name, as after `importlib.reload()` or when you run a notebook cell again) replaces the old one under its name.
 - A bound method works too: `grafo.task("billing.charge")(service.charge)`, then `Node(service.charge)`. Grafo finds it again on each attribute access.
 - A lambda in kwargs is not saved as a function. See [Lambdas in a saved run](#lambdas-in-a-saved-run).
-- In a new process, import the modules that hold your tasks and hooks before you restore a run, so their decorators run. A saved name that is not registered makes `restore()` raise `UnregisteredTaskError`.
+- In a new process, import the modules that hold your tasks and hooks before you restore a run, so their decorators run (with automatic names, also pass the modules as `auto_register_from`). A saved name that is not registered makes `restore()` raise `UnregisteredTaskError`.
 
 Give every node you save an explicit `uuid=`. `restore()` finds nodes by uuid, and the default uuid is random, so a tree you build again in a new process would not match the saved one.
+
+### Automatic names with `auto_register`
+
+Decorators are optional when you build the executor with `auto_register=True` (keyword-only, default `False`). Then a save (`snapshot()`, `validate()` or an `on_checkpoint` save) that meets a coroutine or hook that is not registered registers it under its **automatic name**, `module.qualname`:
+
+- `async def fetch_orders` in the module `myapp.jobs` is saved as `"myapp.jobs.fetch_orders"`.
+- A function in a class body, used through the class (`Node(Service.run)`, or a `@staticmethod`), is saved as `"myapp.jobs.Service.run"`.
+- Tasks go to `TaskRegistry` and hooks to `HookRegistry`, as with the decorators. Nodes that a hook adds while the tree runs are registered at the next checkpoint.
+
+The rules:
+
+- **An explicit name wins.** A function that is already registered, under any name, keeps that name. No second entry is added. If you give a function an explicit name after a save registered it automatically (`@grafo.task("name")` or `register()` later in the same process), the explicit name replaces the automatic entry instead of raising.
+- **The function must be found at its name.** Grafo looks up `module.qualname` in the already-imported module (it reads `sys.modules` and the module and class namespaces, and never imports anything) and gives the name only if the function stored there is the function itself. So a `functools.wraps` wrapper (it copies the name of the function it wraps), a function made by a factory, and all but the last function defined in a loop are refused, as are functions whose module is not imported.
+- **Some functions have no automatic name.** A lambda, a function defined inside another function (`<locals>` in its qualified name), a function defined in `__main__` (the script you run with `python script.py`), a bound method of an object (the name cannot say which object; this includes classmethods), a `functools.partial`, a callable object, and the wrapped or generated functions above cannot be named. The save raises `UnserializableNodeError`, `validate()` lists each one, and a checkpoint fails the run. Register these by name with `@grafo.task("name")`, `@grafo.hook("name")` or `TaskRegistry.register("name", fn)`.
+- **A name clash raises.** If another function is already registered under the automatic name, the save raises `UnserializableNodeError` and names both functions. After `importlib.reload()`, the new definition is the function now found at the name, so it replaces the old entry.
+- **The registries are process-wide.** Automatic entries go into the same `TaskRegistry` and `HookRegistry` as decorated ones. After any executor with `auto_register=True` has saved a function, every executor in that process, also one with `auto_register=False`, can save it. Saves from several threads are safe.
+- **Off by default.** With `auto_register=False`, nothing is registered for you and every message is the same as in Grafo 0.5.0.
+
+!!! warning "Automatic names follow your module layout"
+    A saved run stores the automatic name. If you rename the function, move it to another module, or rename the module, a run saved before the change cannot be restored: the old name no longer matches any function. For production runs that must live across deployments, give each task and hook an explicit, stable name with `@grafo.task("name")` or `@grafo.hook("name")`. Then you can move and rename the code freely. A function that already has an explicit name is never saved under its automatic name.
+
+#### Restore in a new process
+
+A new process has registered nothing yet, and `restore()` never imports a module or resolves a dotted name from the saved file: that would let a saved file choose which code runs. Instead, you import the modules that define your tasks and hooks, and pass the module objects to `restore()` as `auto_register_from`:
+
+```text
+TreeExecutor.restore(state, auto_register_from=[jobs])
+```
+
+For each saved name that the registries do not have, `restore()` looks at the async functions (`async def`, also async generators) defined in those modules, at module level and in class bodies, and uses the one whose automatic name matches. Plain `def` functions, imported names and aliases are never matched, and other objects in the module (proxies, mocks) are skipped without being touched. The registries always win, and `restore()` adds nothing to them.
+
+!!! warning "The modules you pass are an allow-list"
+    A saved file is data that someone could change. With `auto_register_from`, a changed file can point any task or hook of the run at **any async function defined in the modules you pass**, including those in class bodies. It can choose among those functions but nothing else, and it never makes Grafo import a module. So pass modules that hold only tasks and hooks, not modules with other async functions (database helpers, admin actions). For full control, use explicit names: then only the functions you registered can be named. `auto_register_from` takes module objects only: a string or a single module raises `TypeError`. It also turns `auto_register` on for the restored executor, so its next save registers those functions. `restore(state, auto_register=True)` turns the flag on without the module lookup.
+
+This also lets you add an explicit name later: a run saved under `"shop.jobs.quote"` restores with `auto_register_from=[jobs]` even after you decorate `quote` with `@grafo.task("quote")`, and its next save uses `"quote"`.
+
+Here is a complete program in three files. `shop/jobs.py` holds the tasks, with no decorator. `start.py` runs the tree with `auto_register=True` and an `on_checkpoint` hook that writes a JSON file; a node pauses the run. `resume.py` is a new process: it imports `shop.jobs`, restores the run with `auto_register_from=[jobs]` and resumes it.
+
+<!-- These three files are run as two real processes by tests/test_auto_register.py.
+     They use the `py` fence, so tests/test_guide_snippets.py (which runs `python`
+     blocks as __main__) skips them: a task defined in __main__ has no automatic name. -->
+
+```py title="shop/jobs.py"
+"""Order tasks with no decorator. Grafo names them shop.jobs.<qualname>."""
+
+from grafo import Pause
+
+APPROVED: set[str] = set()  # stands for an approval system
+
+
+async def quote(order_id: str) -> int:
+    return 120
+
+
+async def approve(order_id: str, total: int) -> int:
+    if order_id not in APPROVED:
+        raise Pause()  # wait for a person; runs again on resume
+    return total
+
+
+class Invoices:
+    @staticmethod
+    async def send(order_id: str, total: int) -> str:
+        return f"invoice {order_id}: {total}"
+```
+
+```py title="start.py"
+import asyncio
+import json
+from pathlib import Path
+
+from grafo import Node, RunState, TreeExecutor
+from shop import jobs
+
+
+async def save(state: RunState) -> None:
+    Path("run.json").write_text(json.dumps(state.to_dict()))
+
+
+async def main() -> None:
+    quote = Node(jobs.quote, uuid="quote", kwargs={"order_id": "A-1"})
+    approve = Node(jobs.approve, uuid="approve", kwargs={"order_id": "A-1"})
+    send = Node(jobs.Invoices.send, uuid="send", kwargs={"order_id": "A-1"})
+    await quote.connect(approve, forward="total")
+    await approve.connect(send, forward="total")
+    ex = TreeExecutor(
+        uuid="order-A-1", roots=[quote], on_checkpoint=save, auto_register=True
+    )
+    await ex.run()
+    print(ex.status.value)  # -> paused
+    saved = json.loads(Path("run.json").read_text())
+    print(saved["nodes"]["quote"]["task"])  # -> shop.jobs.quote
+    print(saved["nodes"]["send"]["task"])  # -> shop.jobs.Invoices.send
+
+
+asyncio.run(main())
+```
+
+```py title="resume.py"
+import asyncio
+import json
+from pathlib import Path
+
+from grafo import RunState, TreeExecutor
+from shop import jobs  # you import it; restore() never imports anything
+
+
+async def save(state: RunState) -> None:
+    Path("run.json").write_text(json.dumps(state.to_dict()))
+
+
+async def main() -> None:
+    jobs.APPROVED.add("A-1")  # a person approved the order
+    state = RunState.from_dict(json.loads(Path("run.json").read_text()))
+    ex = TreeExecutor.restore(state, on_checkpoint=save, auto_register_from=[jobs])
+    results = await ex.resume()
+    print(ex.status.value)  # -> completed
+    print(results[-1].output)  # -> invoice A-1: 120
+
+
+asyncio.run(main())
+```
+
+Run `python start.py`, then `python resume.py`, from the folder that holds `shop/`.
+
+#### What cannot be named
+
+This sample runs as a script, so its functions live in `__main__` and have no automatic name. It shows the errors, and the fix: an explicit name.
+
+```python
+import asyncio
+
+import grafo
+from grafo import Node, TreeExecutor, UnserializableNodeError, ValidationError
+
+
+async def greet() -> str:
+    return "hello"
+
+
+def make_task():
+    async def inner() -> str:
+        return "inner"
+
+    return inner
+
+
+async def main() -> None:
+    ex = TreeExecutor(roots=[Node(greet, uuid="a")], auto_register=True)
+    try:
+        ex.snapshot()
+    except UnserializableNodeError as error:
+        print(error)
+        # -> Cannot save node 'a', coroutine: greet cannot get an automatic name: it is defined in __main__, which is a different module in another process. Register it by name with @grafo.task('name') or grafo.TaskRegistry.register('name', fn).
+
+    grafo.task("greet")(greet)  # an explicit name always works
+    print(ex.snapshot().nodes["a"].task)  # -> greet
+
+    node = Node(make_task(), uuid="b", on_after_run=(lambda: None, None))
+    ex = TreeExecutor(roots=[node], auto_register=True)
+    try:
+        ex.validate()
+    except ValidationError as error:
+        for problem in error.problems:
+            print(problem.node, problem.slot)
+        # -> b coroutine
+        # -> b on_after_run
+
+
+asyncio.run(main())
+```
 
 ### Lambdas in a saved run
 
@@ -463,7 +634,7 @@ asyncio.run(main())
 
 | Error | When |
 |---|---|
-| `UnserializableNodeError` | `snapshot()` meets a coroutine or hook that is not registered. `.node` and `.slot` say where. |
+| `UnserializableNodeError` | `snapshot()` meets a coroutine or hook that is not registered. With `auto_register`: one that cannot get an automatic name, or whose automatic name another function holds. `.node` and `.slot` say where. |
 | `UnserializableValueError` | `snapshot()` meets a value that has no JSON form and there is no codec. The message names the node and the key. |
 | `UnsupportedSchemaError` | `RunState.from_dict()` gets a `schema` other than `grafo.run/1`. |
 | `UnregisteredTaskError` | `restore()` (or `TaskRegistry.get()`) meets a task or hook name that is not registered. |
@@ -1449,12 +1620,12 @@ Grafo also logs a warning, "Node total has no expected type", for each restored 
 | A `Node` inside kwargs or hook kwargs | Kept as a reference, and turned back into the restored node. |
 | A lambda (or plain function) in kwargs, hook kwargs or `on_before_forward` kwargs | Not kept as a function. It is called at every save. `lambda: a.output` (the exact output of one node of the tree) is kept as a reference and reads the output again after a restore. A lambda whose reads are all final outputs keeps its value. A lambda that read an output that was not final (the node had not finished, or is on a cycle) is kept as a marker, which `restore()` refuses in a node that can run again; in a cycle only the exact form survives. Reads of anything other than `output` and `aggregated_output` are not tracked. See [Lambdas in a saved run](#lambdas-in-a-saved-run). |
 | Values with no JSON form (datetimes, your own classes) | Kept only with a codec. Without one, `snapshot()` raises `UnserializableValueError`. |
-| Hooks (`on_connect`, `on_disconnect`, `on_before_run`, `on_after_run`, `on_before_forward`) | Kept by registered name, with their kwargs. Unregistered hooks cannot be saved. |
+| Hooks (`on_connect`, `on_disconnect`, `on_before_run`, `on_after_run`, `on_before_forward`) | Kept by registered name (explicit or automatic), with their kwargs. Unregistered hooks cannot be saved. |
 | Run status, run id, description, event log and `summary()` | Kept. The log keeps growing after `resume()`. |
 | Errors | Kept as `RestoredError` (original class name, message, traceback). The exception object itself is gone. |
 | Coroutines that were running (the asyncio tasks) | Not kept. Python cannot save a coroutine halfway, so the node runs again from its start. A yielding node also starts over. |
 | The queue, workers and locks | Not kept. `resume()` builds new ones and finds the ready nodes from the graph and the log. |
-| `on_checkpoint`, `clock` and `codec` | Not kept. Pass them to `restore()` again; the restored executor then uses them. |
+| `on_checkpoint`, `clock`, `codec` and `auto_register` | Not kept. Pass them to `restore()` again (`auto_register_from` turns `auto_register` on); the restored executor then uses them. |
 | The node type parameter (`Node[int]`) | Not kept. Restored nodes do no type validation, and Grafo logs a warning for each. |
 
 ### Failure messages
@@ -1462,6 +1633,8 @@ Grafo also logs a warning, "Node total has no expected type", for each restored 
 | Error | Example message |
 |---|---|
 | `UnserializableNodeError` from `snapshot()` | `Cannot save node 'plain', coroutine: plain is not registered in the task registry; register it with @grafo.task.` |
+| `UnserializableNodeError` from `snapshot()` with `auto_register`, for a function with no automatic name | `Cannot save node 'a', coroutine: greet cannot get an automatic name: it is defined in __main__, which is a different module in another process. Register it by name with @grafo.task('name') or grafo.TaskRegistry.register('name', fn).` |
+| `UnserializableNodeError` from `snapshot()` with `auto_register`, for a name clash | `Cannot save node 'a', coroutine: cannot register fetch_orders under its automatic name 'shop.jobs.fetch_orders': the task registry already holds another function, other_fetch, under that name. Register it by name with @grafo.task('name') or grafo.TaskRegistry.register('name', fn).` |
 | `UnserializableValueError` from `snapshot()` | `Cannot save node 'dated', kwargs: Cannot encode value at $['when']: type 'datetime' is not JSON; a codec is needed to save it.` |
 | `UnserializableValueError` from `snapshot()`, for a lambda that raised without reading an unfinished node | `Cannot save node 'b', kwargs: Cannot encode value at $['value']: the lambda raised ZeroDivisionError: division by zero` |
 | `PendingLambdaError` from `restore()`, for a lambda saved before the output it read was final | `Cannot restore node 'b', kwargs: the lambda at $['value'] read node(s) 'a' while the value could still change (they had not finished, or a cycle runs them or this node again), so it cannot be rebuilt from this save. Forward the value with connect(..., forward=...), use the exact form lambda: other.output, or restore a save taken after 'a' finished.` |
@@ -1469,7 +1642,7 @@ Grafo also logs a warning, "Node total has no expected type", for each restored 
 | A `checkpoint_failed` event (nothing is raised; the run ends `failed`) | `data={"type": "UnserializableNodeError", "message": "Cannot save node 'extra', coroutine: hook_demo_extra is not registered in the task registry; register it with @grafo.task."}` |
 | `ValidationError` from `validate()`, or from `run()`, `yielding()` and `resume()` when `on_checkpoint` is set | `Run 'orders-report' is not valid: 2 problem(s) found.` followed by one line per problem. No node runs. |
 | `UnsupportedSchemaError` from `RunState.from_dict()` | `Unsupported run schema 'grafo.run/2'; expected 'grafo.run/1'.` |
-| `UnregisteredTaskError` from `restore()` | `Cannot restore node 'ok', coroutine: 'gone' is not registered in the task registry` |
+| `UnregisteredTaskError` from `restore()` | `Cannot restore node 'ok', coroutine: 'gone' is not registered in the task registry` (with `auto_register_from`, followed by `and no function in the given modules has that automatic name`) |
 | `RunStatusError` from `resume()` | `Cannot resume run 'orders-report': its status is 'completed'; only 'failed' and 'paused' runs can be resumed.` |
 | `RunStatusError` from `run()` or `yielding()` on a paused, pausing or running run | `Cannot call run() on run 'orders-report': its status is 'paused'; call resume() to go on from where it stopped.` |
 

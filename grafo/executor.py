@@ -5,9 +5,10 @@ import inspect
 import time
 import traceback
 from collections import deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator
 from dataclasses import replace
 from datetime import datetime, timezone
+from types import ModuleType
 from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
@@ -33,7 +34,13 @@ from .errors import (
     UnserializableValueError,
     ValidationError,
 )
-from .registry import HookRegistry, TaskRegistry
+from .registry import (
+    HookRegistry,
+    TaskRegistry,
+    _AutomaticNameTaken,
+    _module_functions,
+    _NoAutomaticName,
+)
 from .state import (
     EdgeState,
     ErrorState,
@@ -80,6 +87,50 @@ def _unregistered_hook_error(
         node=uuid,
         slot=slot,
     )
+
+
+def _name_in(
+    registry: type[TaskRegistry] | type[HookRegistry],
+    uuid: str,
+    slot: str,
+    fn: Any,
+    auto: bool,
+) -> str:
+    """
+    The registered name of `fn`, for slot `slot` of node `uuid`. With
+    `auto`, an unregistered function is first registered under its
+    automatic name. Raises UnserializableNodeError naming the node and slot.
+    """
+    if not auto:
+        try:
+            return registry.name_of(fn)
+        except UnregisteredTaskError as exc:
+            if registry is TaskRegistry:
+                raise _unregistered_task_error(uuid, fn) from exc
+            raise _unregistered_hook_error(uuid, slot, fn) from exc
+    kind = registry._kind
+    hint = (
+        f"Register it by name with @grafo.{kind}('name') or "
+        f"grafo.{registry.__name__}.register('name', fn)."
+    )
+    try:
+        return registry._name_or_register(fn)
+    except _NoAutomaticName as exc:
+        raise UnserializableNodeError(
+            f"Cannot save node {uuid!r}, {slot}: {_label(fn)} cannot get an "
+            f"automatic name: {exc}. {hint}",
+            node=uuid,
+            slot=slot,
+        ) from exc
+    except _AutomaticNameTaken as exc:
+        raise UnserializableNodeError(
+            f"Cannot save node {uuid!r}, {slot}: cannot register {_label(fn)} "
+            f"under its automatic name {exc.name!r}: the {kind} registry "
+            f"already holds another function, {_label(exc.other)}, under that "
+            f"name. {hint}",
+            node=uuid,
+            slot=slot,
+        ) from exc
 
 
 def _duplicate_uuid_error(uuid: str) -> UnserializableNodeError:
@@ -132,18 +183,17 @@ def _save_hook(
     codec: Codec | None,
     found: list[Node],
     scope: SaveScope,
+    auto: bool,
 ) -> HookState | None:
     """
     Saves one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or None.
-    Raises UnserializableNodeError when the callback is not registered.
+    Raises UnserializableNodeError when the callback is not registered (and,
+    with `auto`, cannot be registered under its automatic name).
     """
     if prop is None:
         return None
     callback, fixed_kwargs = prop
-    try:
-        name = HookRegistry.name_of(callback)
-    except UnregisteredTaskError as exc:
-        raise _unregistered_hook_error(uuid, slot, callback) from exc
+    name = _name_in(HookRegistry, uuid, slot, callback, auto)
     kwargs = _save_value(
         uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, scope
     )
@@ -151,7 +201,7 @@ def _save_hook(
 
 
 def _save_node(
-    node: Node, codec: Codec | None, found: list[Node], scope: SaveScope
+    node: Node, codec: Codec | None, found: list[Node], scope: SaveScope, auto: bool
 ) -> tuple[NodeState, list[EdgeState]]:
     """
     Saves one node and the edges to its children, slot by slot in the
@@ -160,14 +210,11 @@ def _save_node(
     """
     uuid = node.uuid
     scope.owner = node
-    try:
-        task_name = TaskRegistry.name_of(node.coroutine)
-    except UnregisteredTaskError as exc:
-        raise _unregistered_task_error(uuid, node.coroutine) from exc
+    task_name = _name_in(TaskRegistry, uuid, "coroutine", node.coroutine, auto)
     kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found, scope)
     saved_output = _save_value(uuid, "output", _output_of(node), codec, found, scope)
     hooks = {
-        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found, scope)
+        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found, scope, auto)
         for slot in _NODE_HOOK_SLOTS
     }
     edges = []
@@ -177,7 +224,7 @@ def _save_node(
         if child.uuid in node._forward_map:
             forward, prop = node._forward_map[child.uuid]
             slot = f"on_before_forward[{child.uuid!r}]"
-            on_before_forward = _save_hook(uuid, slot, prop, codec, found, scope)
+            on_before_forward = _save_hook(uuid, slot, prop, codec, found, scope, auto)
         edges.append(
             EdgeState(
                 parent=uuid,
@@ -230,19 +277,21 @@ def _check_hook(
     found: list[Node],
     problems: list[Exception],
     scope: SaveScope,
+    auto: bool,
 ) -> None:
     """
     Checks one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or
-    nothing when it is None: the callback is registered (slot `slot`) and
-    the fixed kwargs can be encoded (slot `<slot>.kwargs`). Both are checked.
+    nothing when it is None: the callback is registered (slot `slot`; with
+    `auto`, registered now under its automatic name if it can be) and the
+    fixed kwargs can be encoded (slot `<slot>.kwargs`). Both are checked.
     """
     if prop is None:
         return
     callback, fixed_kwargs = prop
     try:
-        HookRegistry.name_of(callback)
-    except UnregisteredTaskError:
-        problems.append(_unregistered_hook_error(uuid, slot, callback))
+        _name_in(HookRegistry, uuid, slot, callback, auto)
+    except UnserializableNodeError as exc:
+        problems.append(exc)
     _check_value(
         uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems, scope
     )
@@ -291,6 +340,7 @@ def _check_node(
     ran: set[str | None],
     problems: list[Exception],
     scope: SaveScope,
+    auto: bool,
 ) -> None:
     """
     Checks one node slot by slot, in the order `_save_node()` saves them,
@@ -300,20 +350,22 @@ def _check_node(
     uuid = node.uuid
     scope.owner = node
     try:
-        TaskRegistry.name_of(node.coroutine)
-    except UnregisteredTaskError:
-        problems.append(_unregistered_task_error(uuid, node.coroutine))
+        _name_in(TaskRegistry, uuid, "coroutine", node.coroutine, auto)
+    except UnserializableNodeError as exc:
+        problems.append(exc)
     _check_value(uuid, "kwargs", node.kwargs, codec, found, problems, scope)
     _check_value(uuid, "output", _output_of(node), codec, found, problems, scope)
     for slot in _NODE_HOOK_SLOTS:
-        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems, scope)
+        _check_hook(
+            uuid, slot, getattr(node, slot), codec, found, problems, scope, auto
+        )
     for child in node.children:
         target = node._forward_map.get(child.uuid)
         if target is None:
             continue
         name, prop = target
         slot = f"on_before_forward[{child.uuid!r}]"
-        _check_hook(uuid, slot, prop, codec, found, problems, scope)
+        _check_hook(uuid, slot, prop, codec, found, problems, scope, auto)
         _check_forward(node, child, name, ran, problems)
 
 
@@ -340,17 +392,30 @@ def _save_error(error: Exception, node: str | None) -> ErrorState:
 
 
 def _lookup(
-    registry: type[TaskRegistry] | type[HookRegistry], uuid: str, slot: str, name: str
+    registry: type[TaskRegistry] | type[HookRegistry],
+    uuid: str,
+    slot: str,
+    name: str,
+    extra: dict[str, Callable[..., Any]] | None = None,
 ) -> Callable[..., Any]:
     """
-    The function registered as `name`, for slot `slot` of node `uuid`.
+    The function registered as `name`, for slot `slot` of node `uuid`. When
+    the registry has no `name`, the function of `extra` (the functions of
+    the modules given to `restore()`, by automatic name) with that name.
     Raises UnregisteredTaskError naming the node and the slot.
     """
     try:
         return registry.get(name)
     except UnregisteredTaskError as exc:
+        if extra is not None and name in extra:
+            return extra[name]
+        more = (
+            " and no function in the given modules has that automatic name"
+            if extra is not None
+            else ""
+        )
         raise UnregisteredTaskError(
-            f"Cannot restore node {uuid!r}, {slot}: {exc}"
+            f"Cannot restore node {uuid!r}, {slot}: {exc}{more}"
         ) from exc
 
 
@@ -439,11 +504,12 @@ def _restore_hook(
     saved: HookState | None,
     nodes: dict[str, Node],
     codec: Codec | None,
+    extra: dict[str, Callable[..., Any]] | None,
 ) -> tuple[Callable[..., Any], dict[str, Any]] | None:
     """Rebuilds one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or None."""
     if saved is None:
         return None
-    callback = _lookup(HookRegistry, uuid, slot, saved.hook)
+    callback = _lookup(HookRegistry, uuid, slot, saved.hook, extra)
     kwargs = _restore_value(uuid, f"{slot}.kwargs", saved.kwargs, nodes, codec)
     return (callback, kwargs)
 
@@ -467,12 +533,14 @@ def _check_structure(state: RunState) -> None:
                 )
 
 
-def _create_node(uuid: str, saved: NodeState) -> Node:
+def _create_node(
+    uuid: str, saved: NodeState, extra: dict[str, Callable[..., Any]] | None
+) -> Node:
     """
     Pass 1 of `restore()`: a new Node with its task, timeout, status, run
     count, runtime and level. No kwargs, output or hooks yet.
     """
-    coroutine = _lookup(TaskRegistry, uuid, "coroutine", saved.task)
+    coroutine = _lookup(TaskRegistry, uuid, "coroutine", saved.task, extra)
     node: Node[Any] = Node(coroutine=coroutine, uuid=uuid, timeout=saved.timeout)
     status = NodeStatus(saved.status)
     if status is NodeStatus.RUNNING:
@@ -486,7 +554,11 @@ def _create_node(uuid: str, saved: NodeState) -> Node:
 
 
 def _fill_node(
-    node: Node, saved: NodeState, nodes: dict[str, Node], codec: Codec | None
+    node: Node,
+    saved: NodeState,
+    nodes: dict[str, Node],
+    codec: Codec | None,
+    extra: dict[str, Callable[..., Any]] | None,
 ) -> None:
     """
     Pass 2 of `restore()`: decodes the kwargs, the output and the hooks of
@@ -509,11 +581,16 @@ def _fill_node(
     else:
         node._output = output
     for slot in _NODE_HOOK_SLOTS:
-        hook = _restore_hook(uuid, slot, getattr(saved, slot), nodes, codec)
+        hook = _restore_hook(uuid, slot, getattr(saved, slot), nodes, codec, extra)
         setattr(node, slot, hook)
 
 
-def _wire_edge(edge: EdgeState, nodes: dict[str, Node], codec: Codec | None) -> None:
+def _wire_edge(
+    edge: EdgeState,
+    nodes: dict[str, Node],
+    codec: Codec | None,
+    extra: dict[str, Callable[..., Any]] | None,
+) -> None:
     """
     Adds one saved edge directly, as `connect()` would leave it, but runs no
     hook, changes no level and checks no forward parameter.
@@ -523,7 +600,9 @@ def _wire_edge(edge: EdgeState, nodes: dict[str, Node], codec: Codec | None) -> 
     hook = None
     if edge.forward is not None:
         slot = f"on_before_forward[{edge.child!r}]"
-        hook = _restore_hook(edge.parent, slot, edge.on_before_forward, nodes, codec)
+        hook = _restore_hook(
+            edge.parent, slot, edge.on_before_forward, nodes, codec, extra
+        )
     parent.children.append(child)
     child._add_event(parent._event)
     if edge.forward is not None:
@@ -683,6 +762,11 @@ def _check_on_checkpoint(value: Any) -> None:
         )
 
 
+def _check_auto_register(value: Any) -> None:
+    if not isinstance(value, bool):
+        raise TypeError(f"auto_register must be a bool, got {type(value).__name__}")
+
+
 class TreeExecutor(Generic[N]):
     """
     Processes a tree of nodes concurrently. Rules:
@@ -710,6 +794,21 @@ class TreeExecutor(Generic[N]):
         codec: Optional; the `Codec` for values that are not JSON data. It
             is used by the checkpoint saves and their automatic `validate()`,
             and by `snapshot()` and `validate()` when they get no codec.
+        auto_register: Keyword-only; default False. When True, a save
+            (`snapshot()`, `validate()`, a checkpoint) that meets a node
+            coroutine or hook that is not registered registers it under its
+            automatic name, `module.qualname` (for example
+            `myapp.jobs.fetch_orders`). A function that is already
+            registered keeps its name. The function must be the object
+            stored at that path in its imported module, so wrappers made
+            with `functools.wraps`, functions made by a factory or in a loop
+            are refused. A lambda, a function defined inside
+            another function, a function defined in `__main__`, a bound
+            method, a `functools.partial` or a callable object has no
+            automatic name: the save raises `UnserializableNodeError` (and
+            `validate()` lists it). Automatic names follow the module
+            layout, so renaming or moving the function breaks saved runs;
+            register it with an explicit name to avoid that.
     """
 
     def __init__(
@@ -721,14 +820,17 @@ class TreeExecutor(Generic[N]):
         on_checkpoint: Callable[[RunState], Awaitable[Any]] | None = None,
         *,
         codec: Codec | None = None,
+        auto_register: bool = False,
     ):
         _check_on_checkpoint(on_checkpoint)
+        _check_auto_register(auto_register)
         self._uuid = uuid or str(uuid4())
         self._description = description
         self._roots = roots or []
         self._clock = clock
         self._on_checkpoint = on_checkpoint
         self._codec = codec
+        self._auto_register = auto_register
 
         self._workers: list[asyncio.Task[None]] = []
         self._busy = 0  # ? REASON: workers currently inside node.run(), never removable
@@ -915,9 +1017,14 @@ class TreeExecutor(Generic[N]):
         attributes or of outside state are not recorded: such a value is
         saved as it is now.
 
+        With `auto_register` on, it registers each unregistered coroutine
+        and hook under its automatic name first (see `TreeExecutor`).
+
         Raises:
-            UnserializableNodeError: a coroutine or hook is not registered, or
-                two different nodes share one uuid.
+            UnserializableNodeError: a coroutine or hook is not registered
+                (with `auto_register`: cannot get an automatic name, or that
+                name belongs to another function), or two different nodes
+                share one uuid.
             UnserializableValueError: a value cannot be encoded; `node` and
                 `slot` say where it is.
         """
@@ -937,7 +1044,9 @@ class TreeExecutor(Generic[N]):
                     raise _duplicate_uuid_error(node.uuid)
                 continue
             found: list[Node] = []
-            nodes[node.uuid], node_edges = _save_node(node, codec, found, scope)
+            nodes[node.uuid], node_edges = _save_node(
+                node, codec, found, scope, self._auto_register
+            )
             saved[node.uuid] = node
             edges.extend(node_edges)
             queue.extend(node.children)
@@ -960,11 +1069,15 @@ class TreeExecutor(Generic[N]):
         Checks, now, that a checkpoint could save the whole run and that
         every stored forward target works, and reports every problem at
         once. Visits the same nodes as `snapshot()`, in the same order.
-        Changes nothing, appends no event, never calls the clock or
-        `on_checkpoint`, and works in every status, also during a run.
+        Changes nothing (except the registries, with `auto_register`),
+        appends no event, never calls the clock or `on_checkpoint`, and
+        works in every status, also during a run.
 
-        For each node it checks: no other node has its uuid; its coroutine
-        and hooks are registered; its kwargs, output and hook kwargs can be
+        With `auto_register` on, it registers each unregistered coroutine
+        and hook that has an automatic name, like `snapshot()`; that is the
+        only change it makes. For each node it checks: no other node has its
+        uuid; its coroutine and hooks are registered (or, with
+        `auto_register`, can be); its kwargs, output and hook kwargs can be
         encoded with `codec` (the executor's own `codec` when it is None);
         for each forward edge, the child has no kwarg
         of the forward name (unless this node already started once, see
@@ -1002,7 +1115,7 @@ class TreeExecutor(Generic[N]):
                 continue
             seen[node.uuid] = node
             found: list[Node] = []
-            _check_node(node, codec, found, ran, problems, scope)
+            _check_node(node, codec, found, ran, problems, scope, self._auto_register)
             queue.extend(node.children)
             queue.extend(found)
         if problems:
@@ -1021,6 +1134,8 @@ class TreeExecutor(Generic[N]):
         codec: Codec | None = None,
         clock: Callable[[], datetime] | None = None,
         on_checkpoint: Callable[[RunState], Awaitable[Any]] | None = None,
+        auto_register: bool = False,
+        auto_register_from: Iterable[ModuleType] | None = None,
     ) -> "TreeExecutor[Any]":
         """
         Builds a new executor that holds the run saved in `state`: the same
@@ -1030,7 +1145,18 @@ class TreeExecutor(Generic[N]):
         with `state`.
 
         Task and hook names are looked up in `TaskRegistry` and
-        `HookRegistry`. `codec` decodes `{"$codec": ...}` values and becomes
+        `HookRegistry`. `restore()` never imports a module and never
+        resolves a dotted name from `state`. `auto_register_from` is a list
+        of module objects that the caller imported: a name the registries
+        do not have is then matched against the automatic names
+        (`module.qualname`) of the async functions defined in those modules
+        (at module level or in a class body). Those functions are an
+        allow-list: a changed save can pick any of them for any slot. A match is used for the node
+        but not added to the registries; the registries always win.
+        Passing `auto_register_from` also turns `auto_register` on for the
+        new executor, so its next save registers those functions.
+        `auto_register` alone sets the new executor's flag, as in
+        `TreeExecutor()`. `codec` decodes `{"$codec": ...}` values and becomes
         the new executor's `codec`, so its checkpoints and snapshots encode
         with it; it is not stored in `state`. `clock` becomes the new executor's clock. A node saved as
         `running` is restored as `ready`. Each saved error becomes a
@@ -1054,7 +1180,10 @@ class TreeExecutor(Generic[N]):
         `snapshot()`, so its results are not rebuilt.
 
         Raises:
-            TypeError: `on_checkpoint` is neither None nor callable.
+            TypeError: `on_checkpoint` is neither None nor callable,
+                `auto_register` is not a bool, or `auto_register_from` is
+                not a list of module objects (a str or a single module is
+                refused).
             ValueError: a root or an edge end is not in `state.nodes`.
             UnregisteredTaskError: a task or hook name is not registered.
             UnserializableValueError: a value cannot be decoded; `node` and
@@ -1069,14 +1198,19 @@ class TreeExecutor(Generic[N]):
                 UnserializableValueError.
         """
         _check_on_checkpoint(on_checkpoint)
+        _check_auto_register(auto_register)
+        extra = None
+        if auto_register_from is not None:
+            extra = _module_functions(auto_register_from)
+            auto_register = True
         _check_structure(state)
         nodes: dict[str, Node] = {}
         for uuid, saved in state.nodes.items():
-            nodes[uuid] = _create_node(uuid, saved)
+            nodes[uuid] = _create_node(uuid, saved, extra)
         for uuid, saved in state.nodes.items():
-            _fill_node(nodes[uuid], saved, nodes, codec)
+            _fill_node(nodes[uuid], saved, nodes, codec, extra)
         for edge in state.edges:
-            _wire_edge(edge, nodes, codec)
+            _wire_edge(edge, nodes, codec, extra)
         # ? REASON: after the edges, so cycles are known. A node that can run
         # again (not done, or on a cycle) cannot use a lambda that was saved
         # as a marker. A run that cannot go on (completed, cancelled,
@@ -1099,6 +1233,7 @@ class TreeExecutor(Generic[N]):
             clock=clock,
             on_checkpoint=on_checkpoint,
             codec=codec,
+            auto_register=auto_register,
         )
         executor._status = RunStatus(state.status)
         executor._has_placeholders = has_placeholders
