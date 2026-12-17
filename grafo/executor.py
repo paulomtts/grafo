@@ -1148,6 +1148,9 @@ class TreeExecutor(Generic[N]):
         """
         Sets the initial number of workers based on the number of root nodes.
         """
+        # ? REASON: the workers of an earlier call have all exited and used
+        # their sentinels; this new set of workers has none queued yet.
+        self._stop_sentinels = 0
         self._workers = [
             asyncio.create_task(self.__worker())
             for _ in range(max(len(self._workers), len(self._roots)))
