@@ -301,10 +301,8 @@ async def test_restore_matches_a_node_that_failed_then_reran():
 
     restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
 
-    assert shape(restored.results) == shape(live) == [
-        ("node", "a", "a"),
-        ("node", "f", "f"),
-    ]
+    assert shape(live) == [("node", "a", "a"), ("node", "f", "f")]
+    assert shape(restored.results) == shape(live)
 
 
 def loops_once(name: str) -> Callable[..., Any]:
@@ -352,10 +350,8 @@ async def test_restore_matches_the_chunks_of_a_failed_yielding_node():
 
     restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
 
-    assert shape(restored.results) == shape(live) == [
-        ("node", "a", "a"),
-        ("chunk", "y", "y-0"),
-    ]
+    assert shape(live) == [("node", "a", "a"), ("chunk", "y", "y-0")]
+    assert shape(restored.results) == shape(live)
 
 
 @pytest.mark.asyncio
