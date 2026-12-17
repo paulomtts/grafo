@@ -499,6 +499,19 @@ def _ready_nodes(roots: list[Node], events: list[Event]) -> list[Node]:
     return ready
 
 
+def _graph_nodes(roots: list[Node]) -> list[Node]:
+    """Every node reached from `roots` through `children`, each once."""
+    seen: dict[Node, None] = {}
+    queue: deque[Node] = deque(roots)
+    while queue:
+        node = queue.popleft()
+        if node in seen:
+            continue
+        seen[node] = None
+        queue.extend(node.children)
+    return list(seen)
+
+
 def _clear_forwarded(node: Node) -> None:
     """
     Removes from each child's kwargs the value `node` forwarded into it on an
@@ -928,16 +941,20 @@ class TreeExecutor(Generic[N]):
         """
         A worker that executes the work contained in a Node.
         """
+        # ? REASON: resume() gives the executor a new queue. A worker of an
+        # earlier run that wakes up late must mark its item done on the queue
+        # it took it from, or the new run's queue.join() returns too early.
+        queue = self._queue
         while True:
-            node: Node = await self._queue.get()
+            node: Node = await queue.get()
             if node is None:
-                self._queue.task_done()
+                queue.task_done()
                 break
             if self._stop.is_set():
                 # ? REASON: stop means "run no more nodes", not "exit". Keep
                 # draining so queue.join() returns; workers exit only on the
                 # None sentinels, which keeps every sentinel consumed.
-                self._queue.task_done()
+                queue.task_done()
                 self._enqueued_nodes.discard(node)
                 continue
 
@@ -1012,7 +1029,7 @@ class TreeExecutor(Generic[N]):
                     )
             finally:
                 self._busy -= 1  # before adjust, so this worker already reads as idle
-                self._queue.task_done()
+                queue.task_done()
                 self._enqueued_nodes.remove(node)
                 await self.__adjust_dynamic_workers(node)
 
@@ -1281,6 +1298,12 @@ class TreeExecutor(Generic[N]):
 
         self._status = RunStatus.RUNNING
         self.__append(resumed_at, "resumed")
+        # ? REASON: a node that failed or paused after it set its done-event
+        # (in forwarding or on_after_run) must not let a child start early.
+        # restore() sets the event only for DONE nodes; do the same here.
+        for node in _graph_nodes(self._roots):
+            if node.status is not NodeStatus.DONE:
+                node._event.clear()
         for node in ready:
             if node.uuid in ran_before:
                 _clear_forwarded(node)
