@@ -1156,7 +1156,8 @@ class TreeExecutor(Generic[N]):
 
         Any Exception (from the hook, from `snapshot()`, or because the hook
         returned something not awaitable) is recorded in `errors` with no
-        node, logged, and stops the tree like a node error. A `Pause` raised
+        node, logged, appended as a `checkpoint_failed` event (data: `type`,
+        `message`), and stops the tree like a node error. A `Pause` raised
         by the hook cannot pause the run; it is recorded as a RuntimeError.
         Returns False when the call failed, True otherwise.
         """
@@ -1173,6 +1174,10 @@ class TreeExecutor(Generic[N]):
             except Exception as e:  # noqa: BLE001 - a failing save stops the tree like a node error
                 self._errors.append(e)
                 logger.error(f"Checkpoint failed: {e}", exc_info=True)
+                self.__log(
+                    "checkpoint_failed",
+                    data={"type": type(e).__name__, "message": str(e)},
+                )
                 self._stop.set()
                 return False
         return True

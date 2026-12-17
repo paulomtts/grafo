@@ -540,6 +540,7 @@ async def test_failing_hook_fails_the_run():
         "run_started",
         "node_started",
         "node_finished",
+        "checkpoint_failed",
         "failed",
     ]
     assert executor.snapshot().errors[0].node is None
@@ -614,7 +615,11 @@ async def test_failing_terminal_call_turns_completed_into_failed():
     await run(executor)
 
     assert executor.status is RunStatus.FAILED
-    assert [e.type for e in executor.events][-2:] == ["completed", "failed"]
+    assert [e.type for e in executor.events][-3:] == [
+        "completed",
+        "checkpoint_failed",
+        "failed",
+    ]
     assert len(recorder.raised) == 1
     assert executor.errors == recorder.raised
     assert len(recorder.calls) == 2 + 1
@@ -663,7 +668,11 @@ async def test_failing_terminal_call_after_stop():
     executor = await stopped_run("run-11a", failing)
 
     assert executor.status is RunStatus.FAILED
-    assert [e.type for e in executor.events][-2:] == ["cancelled", "failed"]
+    assert [e.type for e in executor.events][-3:] == [
+        "cancelled",
+        "checkpoint_failed",
+        "failed",
+    ]
     assert executor.errors == failing.raised
     assert len(failing.raised) == 1
     assert len(failing.calls) == 2
@@ -708,7 +717,9 @@ async def test_snapshot_failure_inside_checkpoint_fails_the_run():
         "run_started",
         "node_started",
         "node_finished",
+        "checkpoint_failed",
         "failed",
+        "checkpoint_failed",
     ]
 
 

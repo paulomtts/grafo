@@ -134,10 +134,13 @@ class Event:
       `"node_failed"`, `"pause_requested"` (appended by
       `TreeExecutor.pause()` or when a node raises `Pause`), `"paused"`
       (appended when a pausing run stops), `"resumed"` (appended by
-      `TreeExecutor.resume()`), `"completed"`, `"failed"` or `"cancelled"`.
+      `TreeExecutor.resume()`), `"checkpoint_failed"` (appended when an
+      `on_checkpoint` save cannot be taken or the hook raises),
+      `"completed"`, `"failed"` or `"cancelled"`.
     - node: the node's uuid for node events; None for run events.
     - data: extra fields for the type, or None. `node_finished` has
-      `{"runtime": float}`; `node_failed` has `{"type": str, "message": str}`;
+      `{"runtime": float}`; `node_failed` and
+      `checkpoint_failed` have `{"type": str, "message": str}`;
       `pause_requested` has `{"by": "host"}` (from `TreeExecutor.pause()`)
       or `{"by": <node uuid>}` (from a node that raised `Pause`).
     """
