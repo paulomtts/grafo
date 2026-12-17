@@ -1086,9 +1086,75 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## Checkpoint to a File and Restore in a New Process
+
+This is a complete program, [`examples/checkpoint_restore.py`](https://github.com/paulomtts/grafo/blob/main/examples/checkpoint_restore.py). The test suite runs it as two separate processes (`tests/test_examples.py`), so the code and the output below are checked on every change.
+
+- **First process (`start`).** It builds a small tree, runs it with an `on_checkpoint` hook that writes every snapshot to a JSON file, and pauses the tree after the first node finishes, as if the host were shutting down.
+- **Second process (`resume`).** It has nothing in memory. It loads the JSON file, restores the executor, and resumes the run to the end. It keeps saving to the same file.
+
+<!-- fmt: off -->
+```python
+--8<-- "examples/checkpoint_restore.py"
+```
+<!-- fmt: on -->
+
+Run it:
+
+```console
+$ python examples/checkpoint_restore.py start run.json
+first process: run is paused, saved to run.json
+  count   pending  output=None
+  load    done     output=[40, 25, 10]
+  report  pending  output=None
+  total   pending  output=None
+
+$ python examples/checkpoint_restore.py resume run.json
+second process: restored a paused run
+second process: run is completed
+  count   done     output=3
+  load    done     output=[40, 25, 10]
+  report  done     output='3 orders, total 75'
+  total   done     output=75
+  node counts: {'pending': 0, 'ready': 0, 'running': 0, 'done': 4, 'failed': 0}
+```
+
+`total` and `count` show `pending` in the first process because they were never queued. `resume()` works out which nodes can run from the saved graph and event log, so it starts them both. The saved file keeps one event log across both processes: it holds one `paused` and one `resumed` event.
+
+Grafo also logs a warning, "Node total has no expected type", for each restored node. The next table explains why.
+
+### What survives a restore
+
+| Part of the run | After `restore()` |
+|---|---|
+| Nodes, edges and forward targets | Kept, including edges that hooks added or removed while the tree ran. |
+| Node status, run count, level, timeout and runtime | Kept. A node that was `running` comes back as `ready`. |
+| Node results (`output`, `aggregated_output`) and kwargs, including forwarded inputs | Kept, as JSON or through your codec. |
+| A `Node` inside kwargs or hook kwargs | Kept as a reference, and turned back into the restored node. |
+| A lambda in kwargs or hook kwargs | Not kept as a function. It is called once at save time, and its value is kept. |
+| Values with no JSON form (datetimes, your own classes) | Kept only with a codec. Without one, `snapshot()` raises `UnserializableValueError`. |
+| Hooks (`on_connect`, `on_disconnect`, `on_before_run`, `on_after_run`, `on_before_forward`) | Kept by registered name, with their kwargs. Unregistered hooks cannot be saved. |
+| Run status, run id, description, event log and `summary()` | Kept. The log keeps growing after `resume()`. |
+| Errors | Kept as `RestoredError` (original class name, message, traceback). The exception object itself is gone. |
+| Coroutines that were running (the asyncio tasks) | Not kept. Python cannot save a coroutine halfway, so the node runs again from its start. A yielding node also starts over. |
+| The queue, workers and locks | Not kept. `resume()` builds new ones and finds the ready nodes from the graph and the log. |
+| `on_checkpoint`, `clock` and `codec` | Not kept. Pass them to `restore()` again. |
+| The node type parameter (`Node[int]`) | Not kept. Restored nodes do no type validation, and Grafo logs a warning for each. |
+
+### Failure messages
+
+| Error | Example message |
+|---|---|
+| `UnserializableNodeError` from `snapshot()` | `Cannot save node 'plain', coroutine: plain is not registered in the task registry; register it with @grafo.task.` |
+| `UnserializableValueError` from `snapshot()` | `Cannot save node 'dated', kwargs: Cannot encode value at $['when']: type 'datetime' is not JSON; a codec is needed to save it.` |
+| `ValidationError` from `validate()`, or from `run()`, `yielding()` and `resume()` when `on_checkpoint` is set | `Run 'orders-report' is not valid: 2 problem(s) found.` followed by one line per problem. No node runs. |
+| `UnsupportedSchemaError` from `RunState.from_dict()` | `Unsupported run schema 'grafo.run/2'; expected 'grafo.run/1'.` |
+| `UnregisteredTaskError` from `restore()` | `Cannot restore node 'ok', coroutine: 'gone' is not registered in the task registry` |
+| `RunStatusError` from `resume()` | `Cannot resume run 'orders-report': its status is 'completed'; only 'failed' and 'paused' runs can be resumed.` |
+
 ## A Full Example
 
-This sample puts the pieces together. A first process runs the tree and saves each checkpoint as JSON. A node pauses the run to wait for approval. A second process restores the run from the saved JSON into a new executor, resumes it, and reads the result.
+This sample puts the pieces together in one script, with the two "processes" as two functions. The first runs the tree and saves each checkpoint as JSON, and a node pauses the run to wait for approval. The second restores the run from the saved JSON into a new executor, resumes it, and reads the result and the run statistics.
 
 ```python
 import asyncio

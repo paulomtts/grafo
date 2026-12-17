@@ -5,6 +5,7 @@ A simple library for building runnable async trees. Trees are a web of interconn
 - Trees can have any shape - including multiple roots - and can be dynamically altered during their runtime
 - State can be passed between nodes manually (as lambda functions) or via forwarding
 - Yielding coroutines produce `Chunk` objects that wrap intermediate results with the node's UUID
+- Durable runs: pause a tree between nodes, save the run as plain JSON (with a full event log), and restore and resume it later, even in another process
 
 ## Installation
 - `pip install grafo` to install on your environment
@@ -72,6 +73,41 @@ await node_a.connect(node_b, forward="data")
 node = Node[str](coroutine=my_string_coroutine)
 # The node will validate that the coroutine returns a string
 ```
+
+**Pausing, saving and resuming a run**
+```python
+import json
+
+import grafo
+from grafo import Node, RunState, RunStatus, TreeExecutor
+
+
+@grafo.task("fetch")  # saved runs refer to coroutines by registered name
+async def fetch() -> int:
+    return 42
+
+
+# Called after every node; you choose the storage.
+async def save(state: RunState) -> None:
+    with open("run.json", "w") as f:
+        json.dump(state.to_dict(), f)
+
+
+executor = TreeExecutor(
+    uuid="my-run", roots=[Node(fetch, uuid="fetch")], on_checkpoint=save
+)
+await executor.run()  # or call executor.pause() from the host while it runs
+print(executor.status)  # RunStatus.COMPLETED, PAUSED, FAILED or CANCELLED
+
+# Later, maybe in another process that imports the module with the @grafo.task functions:
+with open("run.json") as f:
+    state = RunState.from_dict(json.load(f))
+if state.status in (RunStatus.PAUSED, RunStatus.FAILED):  # only these can be resumed
+    executor = TreeExecutor.restore(state, on_checkpoint=save)
+    await executor.resume()
+```
+
+A complete two-process example is in [`examples/checkpoint_restore.py`](examples/checkpoint_restore.py), and the [Pause and Resume guide](https://paulomtts.github.io/grafo/user-guide/pause-and-resume/) covers what is saved, what is not, and the errors you can get.
 
 ## Documentation
 
