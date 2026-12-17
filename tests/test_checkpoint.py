@@ -219,8 +219,8 @@ def test_on_checkpoint_must_be_callable():
     positional = [p for p in init if p.kind is not inspect.Parameter.KEYWORD_ONLY]
     assert positional[-1].name == "on_checkpoint"
     assert positional[-1].default is None
-    # only keyword-only parameters (codec) come after it
-    assert [p.name for p in init[len(positional) :]] == ["codec"]
+    # only keyword-only parameters (codec, auto_register) come after it
+    assert [p.name for p in init[len(positional) :]] == ["codec", "auto_register"]
     restore = inspect.signature(TreeExecutor.restore).parameters["on_checkpoint"]
     assert restore.kind is inspect.Parameter.KEYWORD_ONLY
     assert restore.default is None

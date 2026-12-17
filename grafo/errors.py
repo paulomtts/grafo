@@ -66,7 +66,7 @@ class UnregisteredTaskError(Exception):
 
 class UnserializableNodeError(Exception):
     """
-    Exception raised when `TreeExecutor.snapshot()` cannot save a node: its coroutine or one of its hooks is not registered, or two different nodes share one uuid.
+    Exception raised when `TreeExecutor.snapshot()` cannot save a node: its coroutine or one of its hooks is not registered (with `auto_register`: it cannot get an automatic name, or another function holds that name), or two different nodes share one uuid.
 
     `node` is the uuid of the node that cannot be saved (the parent's uuid for a forward hook). `slot` names the part of the node, for example `coroutine`, `on_after_run`, `on_before_forward['b']` or `uuid`.
     """

@@ -529,7 +529,8 @@ async def gate(total: int) -> int:
 
 async def add_report(source: Node) -> None:
     if not any(child.uuid == "report" for child in source.children):
-        await source.connect(Node(Reports.report, uuid="report"), forward="total")
+        report = Node(Reports.report, uuid="report", kwargs={"total": source.output})
+        await source.connect(report)
 '''
 
 DRIVER = """
@@ -605,7 +606,7 @@ def test_two_process_round_trip_with_undecorated_tasks(tmp_path: Path):
     assert final["status"] == "completed"
     assert final["nodes"]["report"]["task"] == "jobs.Reports.report"
     assert final["nodes"]["report"]["output"] == "total 75"
-    assert final["nodes"]["gate"]["on_after_run"]["hook"] == "jobs.add_report"
+    assert final["nodes"]["gate"]["hooks"]["on_after_run"]["hook"] == "jobs.add_report"
 
 
 # --- the guide's auto-register files run in two processes ------------------

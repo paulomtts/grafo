@@ -1,8 +1,10 @@
 """
 Name registries for node coroutines ("tasks") and hook callables.
 
-Functions are stored by name so that later features can save a function as its
-name and find the function again from that name.
+Functions are stored by name so that a saved run can name a function and a
+restored run can find the function again from that name. A name is given
+explicitly (decorators, `register()`), or, for an executor with
+`auto_register=True`, is the function's automatic name `module.qualname`.
 """
 
 import types
@@ -41,6 +43,51 @@ def _redefined(stored: Callable[..., Any], fn: Callable[..., Any]) -> bool:
     if "<locals>" in qualname or "<lambda>" in qualname:
         return False
     return (stored.__module__, stored.__qualname__) == (fn.__module__, qualname)
+
+
+def _automatic_name(fn: Callable[..., Any]) -> str:
+    """
+    The automatic name of `fn`: `module.qualname`. Only a plain function
+    defined at module level or in a class body has one. Raises
+    `_NoAutomaticName` with the reason otherwise.
+    """
+    if isinstance(fn, types.MethodType):
+        raise _NoAutomaticName(
+            "it is a bound method, and a name cannot identify the object it is bound to"
+        )
+    if not isinstance(fn, types.FunctionType):
+        raise _NoAutomaticName(
+            f"it is not a plain function (it is a {type(fn).__name__})"
+        )
+    module = fn.__module__
+    qualname = fn.__qualname__
+    if "<lambda>" in qualname:
+        raise _NoAutomaticName("it is a lambda")
+    if "<locals>" in qualname:
+        raise _NoAutomaticName(
+            "it is defined inside another function, so its name does not "
+            "identify one function"
+        )
+    if not isinstance(module, str) or not module:
+        raise _NoAutomaticName("it has no module name")
+    if module == "__main__":
+        raise _NoAutomaticName(
+            "it is defined in __main__, which is a different module in another process"
+        )
+    return f"{module}.{qualname}"
+
+
+class _NoAutomaticName(ValueError):
+    """`fn` cannot get an automatic name; the message says why."""
+
+
+class _AutomaticNameTaken(ValueError):
+    """The automatic name of `fn` belongs to another function."""
+
+    def __init__(self, name: str, other: Callable[..., Any]) -> None:
+        super().__init__(name)
+        self.name = name
+        self.other = other
 
 
 class _BaseRegistry:
@@ -111,6 +158,29 @@ class _BaseRegistry:
         raise UnregisteredTaskError(
             f"{label} is not registered in the {cls._kind} registry"
         )
+
+    @classmethod
+    def _name_or_register(cls, fn: Callable[..., Any]) -> str:
+        """
+        The name of `fn` for a save with `auto_register` on. An explicit
+        name wins: if `fn` is stored under any name, that name. Else `fn`
+        is stored under its automatic name `module.qualname` and that name
+        is returned. A new definition of the same function (same module and
+        qualname) replaces the stored one, as in `register()`.
+
+        Raises:
+            _NoAutomaticName: `fn` has no automatic name.
+            _AutomaticNameTaken: another function holds the automatic name.
+        """
+        for name, stored in cls._registry.items():
+            if _same(stored, fn):
+                return name
+        name = _automatic_name(fn)
+        holder = cls._registry.get(name)
+        if holder is not None and not _redefined(holder, fn):
+            raise _AutomaticNameTaken(name, holder)
+        cls._registry[name] = fn
+        return name
 
     @classmethod
     def clear(cls) -> None:
@@ -209,3 +279,58 @@ def hook(arg: Any = None) -> Any:
     Forms: `@hook` (name is `fn.__name__`), `@hook("name")`, `@hook()`.
     """
     return _decorator(HookRegistry, arg)
+
+
+def _module_functions(modules: Any) -> dict[str, Callable[..., Any]]:
+    """
+    The plain functions defined in `modules` (module objects the host
+    imported), by automatic name: module-level functions and the functions
+    in the bodies of the module's classes (also static methods), nested
+    classes too. Imported names that belong to another module are skipped.
+    Never imports anything and never resolves a name.
+
+    Raises:
+        TypeError: `modules` is a module or a str, or holds something that
+            is not a module object.
+    """
+    if isinstance(modules, (types.ModuleType, str)) or not _iterable(modules):
+        raise TypeError(
+            "auto_register_from takes a list of module objects that you "
+            f"imported, got {type(modules).__name__}"
+        )
+    found: dict[str, Callable[..., Any]] = {}
+    for module in modules:
+        if not isinstance(module, types.ModuleType):
+            raise TypeError(
+                "auto_register_from takes a list of module objects that you "
+                f"imported, got an item of type {type(module).__name__}"
+            )
+        _collect(module.__name__, "", vars(module), found)
+    return found
+
+
+def _iterable(value: Any) -> bool:
+    try:
+        iter(value)
+    except TypeError:
+        return False
+    return True
+
+
+def _collect(
+    module: str, prefix: str, namespace: Any, found: dict[str, Callable[..., Any]]
+) -> None:
+    """Adds the functions of one namespace (a module or a class body)."""
+    for key, value in list(namespace.items()):
+        if isinstance(value, staticmethod):
+            value = value.__func__
+        if isinstance(value, types.FunctionType):
+            if value.__module__ != module or value.__qualname__ != prefix + key:
+                continue
+            try:
+                found[_automatic_name(value)] = value
+            except _NoAutomaticName:
+                continue
+        elif isinstance(value, type):
+            if value.__module__ == module and value.__qualname__ == prefix + key:
+                _collect(module, f"{prefix}{key}.", vars(value), found)
