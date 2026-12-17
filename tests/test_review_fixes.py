@@ -555,3 +555,78 @@ async def test_f4_on_checkpoint_saves_with_the_executor_codec():
     )
     assert restored.snapshot().to_dict()["nodes"] == saves[-1]["nodes"]
     assert restored.roots[0].output.year == 2026
+
+
+# --- F10: registry re-registration after a reload, and bound methods ---
+
+
+def _module_level_function(source: str) -> Any:
+    """A new function object with the same module and qualname each call, as
+    importlib.reload() or a re-run notebook cell makes."""
+    namespace: dict[str, Any] = {"__name__": "reloaded_tasks"}
+    exec(source, namespace)  # noqa: S102 - builds a module-level function
+    return namespace["fetch"]
+
+
+@pytest.mark.parametrize("registry", [TaskRegistry, HookRegistry])
+def test_f10_reregistering_a_reloaded_function_replaces_it(registry):
+    old = _module_level_function("async def fetch():\n    return 1\n")
+    new = _module_level_function("async def fetch():\n    return 2\n")
+    assert old is not new
+    assert (old.__module__, old.__qualname__) == (new.__module__, new.__qualname__)
+
+    registry.register("fetch", old)
+    registry.register("fetch", new)
+
+    assert registry.get("fetch") is new
+    assert registry.name_of(new) == "fetch"
+
+
+@pytest.mark.parametrize("registry", [TaskRegistry, HookRegistry])
+def test_f10_a_different_function_under_a_taken_name_still_raises(registry):
+    first = _module_level_function("async def fetch():\n    return 1\n")
+
+    async def other():
+        return 2
+
+    registry.register("fetch", first)
+    with pytest.raises(ValueError, match="already registered"):
+        registry.register("fetch", other)
+    assert registry.get("fetch") is first
+
+
+class _Service:
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+    async def m(self) -> str:
+        return self.label
+
+
+@pytest.mark.asyncio
+async def test_f10_bound_method_is_found_on_each_attribute_access():
+    import grafo
+
+    service = _Service("one")
+    grafo.task("svc.m")(service.m)
+    node = Node(service.m, uuid="n", timeout=5)
+    executor = TreeExecutor(roots=[node])
+
+    state = executor.snapshot()
+
+    assert state.nodes["n"].task == "svc.m"
+    assert TaskRegistry.name_of(service.m) == "svc.m"
+    grafo.task("svc.m")(service.m)  # the same method again: a no-op
+    restored = TreeExecutor.restore(roundtrip(state))
+    await restored.run()
+    assert restored.roots[0].output == "one"
+
+
+def test_f10_another_instance_method_under_a_taken_name_raises():
+    import grafo
+
+    grafo.task("svc.m")(_Service("one").m)
+    with pytest.raises(ValueError, match="already registered"):
+        grafo.task("svc.m")(_Service("two").m)
+    with pytest.raises(ValueError, match="already registered"):
+        grafo.task("svc.other")(TaskRegistry.get("svc.m"))

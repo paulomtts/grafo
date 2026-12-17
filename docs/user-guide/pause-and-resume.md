@@ -64,6 +64,8 @@ The rules:
 
 - Every coroutine and every hook in a tree that you save must be registered.
 - Registering the same function under the same name again does nothing. A name that another function already has, or a second name for one function, raises `ValueError`.
+- A new definition of the same module-level function (same module and same qualified name, as after `importlib.reload()` or when you run a notebook cell again) replaces the old one under its name.
+- A bound method works too: `grafo.task("billing.charge")(service.charge)`, then `Node(service.charge)`. Grafo finds it again on each attribute access.
 - A lambda (or any plain `def` function) in a node's `kwargs` or a hook's kwargs is not saved as a function. Grafo calls it when it saves the run:
     - If the node is `done`, Grafo saves the value the lambda returns.
     - If the node has not finished (`pending`, `ready`, `running` or `failed`), it runs again after a restore, and the lambda would give a different value then. So the lambda must return a `Node`, which Grafo saves as a reference to that node (for example `router_node=lambda: router`). Any other value makes the save fail with `UnserializableValueError`, and `validate()` lists it. To pass one node's output to another, use `connect(..., forward=...)` instead.

@@ -5,10 +5,42 @@ Functions are stored by name so that later features can save a function as its
 name and find the function again from that name.
 """
 
+import types
 from collections.abc import Callable
 from typing import Any, ClassVar
 
 from .errors import UnregisteredTaskError
+
+
+def _same(stored: Callable[..., Any], fn: Callable[..., Any]) -> bool:
+    """
+    True when `fn` is the stored object. Bound methods are compared with
+    `==` (equal when `__func__` and `__self__` match), because each attribute
+    access makes a new bound method object.
+    """
+    if stored is fn:
+        return True
+    if isinstance(stored, types.MethodType) and isinstance(fn, types.MethodType):
+        return stored == fn
+    return False
+
+
+def _redefined(stored: Callable[..., Any], fn: Callable[..., Any]) -> bool:
+    """
+    True when `fn` is a new definition of the stored module-level function:
+    both are plain functions with the same `__module__` and `__qualname__`,
+    as after `importlib.reload()` or a re-run notebook cell. Functions made
+    inside another function (`<locals>`, lambdas) never count, since one
+    factory makes many different functions with the same qualname.
+    """
+    if not (
+        isinstance(stored, types.FunctionType) and isinstance(fn, types.FunctionType)
+    ):
+        return False
+    qualname = fn.__qualname__
+    if "<locals>" in qualname or "<lambda>" in qualname:
+        return False
+    return (stored.__module__, stored.__qualname__) == (fn.__module__, qualname)
 
 
 class _BaseRegistry:
@@ -27,8 +59,11 @@ class _BaseRegistry:
         """
         Store `fn` under `name`.
 
-        Registering the identical object under the same name again is a no-op.
-        A different object under a taken name, or the same object under a
+        Registering the identical object under the same name again is a no-op
+        (for a bound method: the same function on the same object). A new
+        definition of the same module-level function (same `__module__` and
+        `__qualname__`, as after `importlib.reload()`) replaces the stored
+        one. Any other object under a taken name, or the same object under a
         second name, raises `ValueError` and leaves the registry unchanged.
         """
         if not isinstance(name, str):
@@ -38,13 +73,14 @@ class _BaseRegistry:
         if not name:
             raise ValueError(f"{cls._kind} name must not be empty")
         if name in cls._registry:
-            if cls._registry[name] is fn:
+            if _same(cls._registry[name], fn):
                 return
-            raise ValueError(
-                f"{name!r} is already registered in the {cls._kind} registry"
-            )
+            if not _redefined(cls._registry[name], fn):
+                raise ValueError(
+                    f"{name!r} is already registered in the {cls._kind} registry"
+                )
         for other_name, stored in cls._registry.items():
-            if stored is fn:
+            if other_name != name and _same(stored, fn):
                 raise ValueError(
                     f"{fn!r} is already registered in the {cls._kind} registry "
                     f"as {other_name!r}; cannot also register it as {name!r}"
@@ -65,10 +101,11 @@ class _BaseRegistry:
     @classmethod
     def name_of(cls, fn: Callable[..., Any]) -> str:
         """
-        Return the name under which this exact object (by identity) is stored.
+        Return the name under which this exact object (by identity; a bound
+        method by `==`) is stored.
         """
         for name, stored in cls._registry.items():
-            if stored is fn:
+            if _same(stored, fn):
                 return name
         label = getattr(fn, "__qualname__", None) or repr(fn)
         raise UnregisteredTaskError(
