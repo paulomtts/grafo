@@ -332,8 +332,9 @@ async def test_status_cancelled_after_wait_for_timeout():
 
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(executor.run(), timeout=0.05)
-    # run() was cancelled before its end, so nothing decided a terminal status
-    assert executor.status is RunStatus.RUNNING
+    # cancelling the task that awaits run() cancels the run
+    assert executor.status is RunStatus.CANCELLED
+    assert executor.events[-1].type == "cancelled"
 
     await executor.stop_tree()
     assert executor.status is RunStatus.CANCELLED

@@ -192,3 +192,89 @@ async def test_f6_run_on_a_restored_running_or_pausing_save_raises(status):
     with pytest.raises(RunStatusError, match="resume"):
         await restored.run()
     assert ran == ["a", "b"]
+
+
+# --- F7: cancelling the task that awaits the run cancels the run ---
+
+
+async def _slow_chain() -> tuple[Node, Node]:
+    async def slow(i):
+        await asyncio.sleep(0.2)
+        return i
+
+    TaskRegistry.register("slow", slow)
+    a = Node(slow, uuid="a", kwargs={"i": 1}, timeout=5)
+    b = Node(slow, uuid="b", kwargs={"i": 2}, timeout=5)
+    await a.connect(b)
+    return a, b
+
+
+async def _cancel_soon(awaitable: Any) -> None:
+    task = asyncio.ensure_future(awaitable)
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def _consume_all(executor: TreeExecutor) -> None:
+    async for _ in executor.yielding():
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["run", "yielding"])
+async def test_f7_cancelling_the_awaiting_task_cancels_the_run(mode):
+    a, b = await _slow_chain()
+    executor = TreeExecutor(roots=[a])
+    call = executor.run() if mode == "run" else _consume_all(executor)
+
+    await _cancel_soon(call)
+
+    assert executor.status is RunStatus.CANCELLED
+    assert executor.events[-1].type == "cancelled"
+    assert [e.type for e in executor.events].count("cancelled") == 1
+    end = executor.events[-1].seq
+    await asyncio.sleep(0.4)  # the running node finishes; no new node starts
+    assert b.runs == 0
+    assert executor.status is RunStatus.CANCELLED
+    # a node that was already running still logs its own end, nothing else
+    assert [(e.type, e.node) for e in executor.events if e.seq > end] == [
+        ("node_finished", "a")
+    ]
+    executor.pause()
+    assert executor.status is RunStatus.CANCELLED
+    await executor.stop_tree()
+    assert [e.type for e in executor.events].count("cancelled") == 1
+
+
+@pytest.mark.asyncio
+async def test_f7_cancelling_resume_cancels_the_run():
+    a, b = await _slow_chain()
+    executor = TreeExecutor(roots=[a])
+    await _cancel_soon(executor.run())
+    assert executor.status is RunStatus.CANCELLED
+
+    ran: list[str] = []
+    paused = await _paused_executor(ran)
+    paused.roots[0].children[0].coroutine = TaskRegistry.get("slow")
+    paused.roots[0].children[0].kwargs = {"i": 3}
+    await _cancel_soon(paused.resume())
+
+    assert paused.status is RunStatus.CANCELLED
+    assert paused.events[-1].type == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_f7_stop_tree_on_a_restored_running_save_logs_cancelled():
+    ran: list[str] = []
+    executor = await _paused_executor(ran)
+    data = executor.snapshot().to_dict()
+    data["status"] = "running"
+    data["events"] = [e for e in data["events"] if e["type"] not in ("paused",)]
+    restored = TreeExecutor.restore(RunState.from_dict(data))
+
+    await restored.stop_tree()
+
+    assert restored.status is RunStatus.CANCELLED
+    assert restored.events[-1].type == "cancelled"

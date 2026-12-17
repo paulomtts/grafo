@@ -602,6 +602,9 @@ class TreeExecutor(Generic[N]):
         # ? REASON: restore() built this executor from a state saved while the
         # run was RUNNING (a crash save). resume() accepts it once.
         self._restored_running = False
+        # ? REASON: True while run(), resume() or yielding() is driving the
+        # workers, so stop_tree() knows whether a run end will log `cancelled`.
+        self._in_call = False
 
     def __repr__(self):
         expression = (
@@ -1053,6 +1056,10 @@ class TreeExecutor(Generic[N]):
         sentinel. Workers that already got theirs get no second one, because
         an unconsumed sentinel would keep queue.join() waiting forever.
         """
+        self.__stop_workers()
+
+    def __stop_workers(self) -> None:
+        """The synchronous body of `__shutdown()`."""
         self._stop.set()
         for _ in range(len(self._workers) - self._stop_sentinels):
             self._queue.put_nowait(None)
@@ -1189,10 +1196,36 @@ class TreeExecutor(Generic[N]):
         (CREATED, RUNNING or PAUSING). A node error recorded by the end of the
         run still turns it into FAILED. After the run has ended, `status` does
         not change.
+
+        When no `run()`, `resume()` or `yielding()` call is driving the run
+        (for example on an executor that `restore()` built from a crash save),
+        no run end follows, so it appends the `cancelled` event itself.
         """
+        was = self._status
         await self.__shutdown()
-        if self._status in (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSING):
+        if was in (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSING):
             self._status = RunStatus.CANCELLED
+            if (
+                was is not RunStatus.CREATED
+                and not self._in_call
+                and not self._terminal_logged
+            ):
+                self._terminal_logged = True
+                self.__log(RunStatus.CANCELLED.value)
+
+    def __cancelled(self) -> None:
+        """
+        The task that awaits `run()`, `resume()` or `yielding()` was
+        cancelled. Stops the tree like `stop_tree()` (running nodes are not
+        cancelled; no new node starts) and, unless the run already ended or
+        paused, sets CANCELLED and appends the `cancelled` event.
+        """
+        self.__stop_workers()
+        if self._terminal_logged or self._status is RunStatus.PAUSED:
+            return
+        self._status = RunStatus.CANCELLED
+        self._terminal_logged = True
+        self.__log(RunStatus.CANCELLED.value)
 
     def __check_can_run(self, method: str) -> None:
         """
@@ -1244,10 +1277,7 @@ class TreeExecutor(Generic[N]):
         )
         start_time = time.perf_counter()
 
-        await self._queue.join()
-        await self.__shutdown()
-        await asyncio.gather(*self._workers, return_exceptions=True)
-        await self.__end_run()
+        await self.__drive()
 
         end_time = time.perf_counter()
         logger.info(
@@ -1330,11 +1360,26 @@ class TreeExecutor(Generic[N]):
         self._workers = [asyncio.create_task(self.__worker()) for _ in ready]
         logger.info(f"Resuming {self._uuid} with {len(ready)} ready node(s)...")
 
-        await self._queue.join()
-        await self.__shutdown()
-        await asyncio.gather(*self._workers, return_exceptions=True)
-        await self.__end_run()
+        await self.__drive()
         return self._output
+
+    async def __drive(self) -> None:
+        """
+        Waits for the queued work, stops the workers and ends the run. If the
+        awaiting task is cancelled, the run is cancelled (`__cancelled()`)
+        and CancelledError propagates.
+        """
+        self._in_call = True
+        try:
+            await self._queue.join()
+            await self.__shutdown()
+            await asyncio.gather(*self._workers, return_exceptions=True)
+            await self.__end_run()
+        except asyncio.CancelledError:
+            self.__cancelled()
+            raise
+        finally:
+            self._in_call = False
 
     async def yielding(
         self,
@@ -1376,21 +1421,28 @@ class TreeExecutor(Generic[N]):
         )
         start_time = time.perf_counter()
 
-        while len(self._enqueued_nodes) > 0 or self._output:
+        self._in_call = True
+        try:
+            while len(self._enqueued_nodes) > 0 or self._output:
+                while self._output:
+                    yield self._output.pop(0)
+                if self._stop.is_set() and not self._output:
+                    break
+                await asyncio.sleep(latency)  # ? REASON: prevent busy-waiting
+
+            await self._queue.join()
+            await self.__shutdown()
+            await asyncio.gather(*self._workers, return_exceptions=True)
+
+            # ? REASON: Yield any remaining results safely
             while self._output:
                 yield self._output.pop(0)
-            if self._stop.is_set() and not self._output:
-                break
-            await asyncio.sleep(latency)  # ? REASON: prevent busy-waiting
-
-        await self._queue.join()
-        await self.__shutdown()
-        await asyncio.gather(*self._workers, return_exceptions=True)
-
-        # ? REASON: Yield any remaining results safely
-        while self._output:
-            yield self._output.pop(0)
-        await self.__end_run()
+            await self.__end_run()
+        except asyncio.CancelledError:
+            self.__cancelled()
+            raise
+        finally:
+            self._in_call = False
 
         end_time = time.perf_counter()
         logger.info(
