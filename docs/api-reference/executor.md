@@ -25,6 +25,10 @@ TreeExecutor(
     description: Optional[str] = None,
     roots: Optional[list[Node]] = None,
     clock: Optional[Callable[[], datetime]] = None,
+    on_checkpoint: Optional[Callable[[RunState], Awaitable[Any]]] = None,
+    *,
+    codec: Optional[Codec] = None,
+    auto_register: bool = False,
 )
 ```
 
@@ -36,6 +40,9 @@ TreeExecutor(
 | `description` | `Optional[str]` | `None` | Optional description of the tree |
 | `roots` | `Optional[list[Node]]` | `None` | List of root nodes to start execution from |
 | `clock` | `Optional[Callable[[], datetime]]` | `None` | Source of wall-clock time, called with no arguments. `None` uses `datetime.now(timezone.utc)`. It must return a timezone-aware `datetime`, which the executor converts to UTC; a naive one raises `ValueError` and a non-`datetime` raises `TypeError` when time is read. The event log (`events`) stamps each event with it: one call per event, and no other call. |
+| `on_checkpoint` | `Optional[Callable[[RunState], Awaitable[Any]]]` | `None` | Awaited with a new `snapshot()` after every node and when the run ends. See [Save Automatically with `on_checkpoint`](../user-guide/pause-and-resume.md#save-automatically-with-on_checkpoint). |
+| `codec` | `Optional[Codec]` | `None` | Keyword-only. Encodes values that are not JSON data in saves. See [The codec](../user-guide/pause-and-resume.md#the-codec). |
+| `auto_register` | `bool` | `False` | Keyword-only. When `True`, a save (`snapshot()`, `validate()`, a checkpoint) registers each unregistered task and hook under its automatic name `module.qualname`. A function already registered keeps its name. Lambdas, nested functions, functions in `__main__`, bound methods, `functools.partial` and callable objects have no automatic name and raise `UnserializableNodeError`. Renaming or moving a function changes its automatic name, so use explicit names for runs that must live across deployments. See [Automatic names with `auto_register`](../user-guide/pause-and-resume.md#automatic-names-with-auto_register). |
 
 ### Example
 
@@ -402,6 +409,30 @@ async def run_with_timeout():
 ```
 
 After `stop_tree()` returns in this example, `executor.status` is `RunStatus.CANCELLED`, even though `run()` never reached its end.
+
+### restore
+
+```python
+@classmethod
+def restore(
+    cls,
+    state: RunState,
+    *,
+    codec: Optional[Codec] = None,
+    clock: Optional[Callable[[], datetime]] = None,
+    on_checkpoint: Optional[Callable[[RunState], Awaitable[Any]]] = None,
+    auto_register: bool = False,
+    auto_register_from: Optional[Iterable[ModuleType]] = None,
+) -> TreeExecutor:
+    """Build a new executor that holds the run saved in `state`."""
+```
+
+Task and hook names are looked up in `TaskRegistry` and `HookRegistry` only. `restore()` never imports a module and never resolves a dotted name from `state`.
+
+- `auto_register_from`: module objects that you imported. A saved name that the registries do not have is matched against the automatic names (`module.qualname`) of the plain functions defined in those modules, at module level or in a class body. The registries always win, and nothing is added to them. Passing it also turns `auto_register` on for the new executor. A string, or a single module that is not in a list, raises `TypeError`.
+- `auto_register`: the new executor's `auto_register` flag, as in the constructor.
+
+See [Save and Restore a Run](../user-guide/pause-and-resume.md#save-and-restore-a-run) for the other parameters and the errors.
 
 ## Execution Behavior
 

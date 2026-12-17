@@ -107,6 +107,8 @@ if state.status in (RunStatus.PAUSED, RunStatus.FAILED):  # only these can be re
     await executor.resume()
 ```
 
+Decorators are optional with `TreeExecutor(..., auto_register=True)`: Grafo then saves each undecorated task and hook under its module path, such as `"myapp.jobs.fetch"`, and a new process restores it with `TreeExecutor.restore(state, auto_register_from=[myapp.jobs])` (module objects you imported; Grafo never imports anything from a saved file). Lambdas, nested functions, functions in `__main__` and bound methods still need an explicit name. Renaming or moving a function changes its automatic name and breaks older saved runs, so prefer explicit names for runs that live across deployments.
+
 A complete two-process example is in [`examples/checkpoint_restore.py`](examples/checkpoint_restore.py), and the [Pause and Resume guide](https://paulomtts.github.io/grafo/user-guide/pause-and-resume/) covers what is saved, what is not, and the errors you can get.
 
 ## Documentation
