@@ -453,9 +453,9 @@ async def test_lambda_that_raises_is_one_problem_and_the_rest_is_checked():
     problems = problems_of(executor)
 
     assert where(problems) == [("a", "kwargs"), ("b", "coroutine")]
-    # a is not done, so its lambda runs when a runs and cannot be saved now;
+    # the lambda read no unfinished node, so its error is a problem;
     # the ZeroDivisionError stays the root cause
-    assert "the lambda at $['v'] runs when the node runs" in str(problems[0])
+    assert "the lambda raised ZeroDivisionError" in str(problems[0])
     assert isinstance(problems[0].__cause__.__cause__, ZeroDivisionError)
 
 

@@ -2,6 +2,7 @@ from ._internal.encoding import Codec
 from .components import Chunk, Node
 from .errors import (
     Pause,
+    PendingLambdaError,
     RestoredError,
     RunStatusError,
     UnregisteredTaskError,
@@ -35,6 +36,7 @@ __all__ = [
     "NodeState",
     "NodeStatus",
     "Pause",
+    "PendingLambdaError",
     "RestoredError",
     "RunState",
     "RunStatus",

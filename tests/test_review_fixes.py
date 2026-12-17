@@ -17,8 +17,6 @@ from grafo import (
     RunStatusError,
     TaskRegistry,
     TreeExecutor,
-    UnserializableValueError,
-    ValidationError,
 )
 
 
@@ -343,15 +341,9 @@ async def test_f15_pause_inside_except_exception_still_pauses(build):
     ]
 
 
-# --- F1 / F13: a lambda (or any plain function) kwarg of a node that will run
-# again cannot be saved unless it returns a Node ---
-
-
-DEFERRED = (
-    "Cannot save node 'b', kwargs: the lambda at $['value'] runs when the node "
-    "runs, so its value cannot be saved before then; forward the value with "
-    "connect(..., forward=...) instead."
-)
+# --- F1 / F13: a lambda (or any plain function) kwarg. 0.4.1 replaced the
+# 0.4.0 rule (refuse every data lambda of an unfinished node): a lambda is
+# saved by what it reads, see tests/test_checkpoint_lambdas.py ---
 
 
 async def _lambda_chain(make_value: Any) -> tuple[Node, Node]:
@@ -371,33 +363,25 @@ async def _lambda_chain(make_value: Any) -> tuple[Node, Node]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "make_value",
+    "make_value,saved",
     [
-        lambda a: lambda: a.output,  # None before a runs
-        lambda a: lambda: a.output["name"],  # raises before a runs
+        # the exact output of one node: a reference
+        (lambda a: lambda: a.output, {"$output_of": "a"}),
+        # raises after reading unfinished a: a pending marker
+        (lambda a: lambda: a.output["name"], {"$lambda": {"reads": ["a"]}}),
     ],
     ids=["returns-data", "raises"],
 )
-async def test_f1_snapshot_refuses_a_data_lambda_of_an_unfinished_node(make_value):
+async def test_f1_snapshot_saves_a_data_lambda_of_an_unfinished_node(make_value, saved):
     a, _ = await _lambda_chain(make_value)
     executor = TreeExecutor(roots=[a])
 
-    with pytest.raises(UnserializableValueError) as info:
-        executor.snapshot()
-
-    assert str(info.value) == DEFERRED
-    assert (info.value.node, info.value.slot, info.value.path) == (
-        "b",
-        "kwargs",
-        "$['value']",
-    )
-    with pytest.raises(ValidationError) as checked:
-        executor.validate()
-    assert [str(p) for p in checked.value.problems] == [DEFERRED]
+    assert executor.snapshot().nodes["b"].kwargs == {"value": saved}
+    executor.validate()
 
 
 @pytest.mark.asyncio
-async def test_f1_on_checkpoint_run_with_a_data_lambda_fails_validation():
+async def test_f1_on_checkpoint_run_with_a_data_lambda_runs():
     a, b = await _lambda_chain(lambda a: lambda: a.output)
     saves: list[RunState] = []
 
@@ -406,9 +390,9 @@ async def test_f1_on_checkpoint_run_with_a_data_lambda_fails_validation():
 
     executor = TreeExecutor(roots=[a], on_checkpoint=save)
 
-    with pytest.raises(ValidationError, match="runs when the node runs"):
-        await executor.run()
-    assert a.runs == 0 and b.runs == 0
+    await executor.run()
+    assert executor.status is RunStatus.COMPLETED
+    assert b.output == "b got 'A-OUT'"
 
 
 @pytest.mark.asyncio
@@ -420,7 +404,9 @@ async def test_f1_done_node_keeps_the_lambda_value():
 
     state = executor.snapshot()
 
-    assert state.nodes["b"].kwargs == {"value": "A-OUT"}
+    # `lambda: a.output` returns a's output itself: saved as a reference.
+    assert state.nodes["b"].kwargs == {"value": {"$output_of": "a"}}
+    assert state.nodes["a"].output == "A-OUT"
 
 
 @pytest.mark.asyncio
@@ -459,11 +445,10 @@ async def test_f1_hook_kwargs_of_an_unfinished_node_use_the_same_rule():
     a = Node(a_task, uuid="a", timeout=5, on_after_run=(after, {"value": lambda: 1}))
     executor = TreeExecutor(roots=[a])
 
-    with pytest.raises(UnserializableValueError) as info:
-        executor.snapshot()
+    hook = executor.snapshot().nodes["a"].on_after_run
 
-    assert info.value.slot == "on_after_run.kwargs"
-    assert "the lambda at $['value'] runs when the node runs" in str(info.value)
+    # it reads no node, so its value is saved
+    assert hook is not None and hook.kwargs == {"value": 1}
 
 
 @pytest.mark.asyncio
@@ -477,8 +462,7 @@ async def test_f1_failed_node_uses_the_same_rule():
     await executor.run()
     assert executor.status is RunStatus.FAILED
 
-    with pytest.raises(UnserializableValueError, match="runs when the node runs"):
-        executor.snapshot()
+    assert executor.snapshot().nodes["n"].kwargs == {"value": 1}
 
 
 def _value_of_a() -> str:
@@ -494,8 +478,7 @@ async def test_f13_a_plain_function_kwarg_is_treated_like_a_lambda():
     b = Node(b_task, uuid="b", timeout=5, kwargs={"value": _value_of_a})
     executor = TreeExecutor(roots=[b])
 
-    with pytest.raises(UnserializableValueError, match="runs when the node runs"):
-        executor.snapshot()
+    assert executor.snapshot().nodes["b"].kwargs == {"value": "plain"}
 
     await executor.run()
     assert b.output == "plain"  # the run calls it

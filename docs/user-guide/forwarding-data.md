@@ -70,6 +70,8 @@ node_b = Node(
 await node_a.connect(node_b)
 ```
 
+If you save and restore runs, see [Lambdas in a saved run](pause-and-resume.md#lambdas-in-a-saved-run): `lambda: node_a.output` can be restored at any time, but a lambda that computes from an output can be restored only from a save taken after that output exists.
+
 ## Forwarding with Transformations
 
 Use `on_before_forward` callback:

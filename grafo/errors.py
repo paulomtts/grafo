@@ -99,6 +99,28 @@ class UnserializableValueError(Exception):
         self.slot = slot
 
 
+class PendingLambdaError(UnserializableValueError):
+    """
+    Exception raised by `TreeExecutor.restore()`, for a state that can go on, when a node that can run again (not done, or on a cycle) holds a `{"$lambda": ...}` marker in its kwargs, its hook kwargs or an `on_before_forward` kwargs, or when any node holds one in its `on_connect` / `on_disconnect` kwargs. Also raised by `run()`, `yielding()` and `resume()` before they would run a node that holds one; a node that a hook queues later fails with it.
+
+    A save stores that marker for a lambda that read an output that was not final yet (the node had not finished, or it is on a cycle), so the lambda's value was not known. The lambda itself cannot be saved, so it cannot be rebuilt.
+
+    `reads` holds the uuids of the nodes the lambda read. `path`, `node` and `slot` say where the marker is.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str,
+        node: str,
+        slot: str,
+        reads: list[str],
+    ) -> None:
+        super().__init__(message, path=path, node=node, slot=slot)
+        self.reads = reads
+
+
 class RestoredError(Exception):
     """
     Stands for an error loaded from a saved run by `TreeExecutor.restore()`. The original exception object is gone after a save; this keeps what was saved.

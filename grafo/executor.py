@@ -5,20 +5,27 @@ import inspect
 import time
 import traceback
 from collections import deque
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 from grafo._internal import Metadata, logger
-from grafo._internal.encoding import Codec, decode, encode
+from grafo._internal.encoding import (
+    Codec,
+    PendingLambda,
+    SaveScope,
+    decode,
+    encode,
+)
 
 from .components import Chunk, Node
 from .errors import (
     ForwardingOverrideError,
     ForwardingParameterError,
     Pause,
+    PendingLambdaError,
     RestoredError,
     RunStatusError,
     UnregisteredTaskError,
@@ -43,6 +50,9 @@ N = TypeVar("N")
 
 _NODE_HOOK_SLOTS = ("on_connect", "on_disconnect", "on_before_run", "on_after_run")
 _TERMINAL_EVENTS = ("completed", "failed", "cancelled")
+_CONNECT_HOOK_SLOTS = ("on_connect.kwargs", "on_disconnect.kwargs")
+# ? REASON: restored statuses that run() or resume() continues.
+_CAN_GO_ON = (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSED, RunStatus.FAILED)
 
 
 def _label(fn: Any) -> str:
@@ -98,15 +108,14 @@ def _save_value(
     value: Any,
     codec: Codec | None,
     found: list[Node],
-    runs_later: bool = False,
+    scope: SaveScope,
 ) -> Any:
     """
-    Encodes one value of node `uuid`. Appends each Node met to `found`.
-    `runs_later` is `_runs_later(node)` for kwargs and hook kwargs (see
-    `encode()`). Raises UnserializableValueError naming the node and the slot.
+    Encodes one value of node `uuid` in `scope`. Appends each Node met to
+    `found`. Raises UnserializableValueError naming the node and the slot.
     """
     try:
-        return encode(value, codec=codec, found=found, runs_later=runs_later)
+        return encode(value, codec=codec, found=found, scope=scope)
     except UnserializableValueError as exc:
         raise UnserializableValueError(
             f"Cannot save node {uuid!r}, {slot}: {exc}",
@@ -122,7 +131,7 @@ def _save_hook(
     prop: tuple[Callable[..., Any], dict[str, Any] | None] | None,
     codec: Codec | None,
     found: list[Node],
-    runs_later: bool = False,
+    scope: SaveScope,
 ) -> HookState | None:
     """
     Saves one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or None.
@@ -136,21 +145,13 @@ def _save_hook(
     except UnregisteredTaskError as exc:
         raise _unregistered_hook_error(uuid, slot, callback) from exc
     kwargs = _save_value(
-        uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, runs_later
+        uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, scope
     )
     return HookState(hook=name, kwargs=kwargs)
 
 
-def _runs_later(node: Node) -> bool:
-    """
-    True when `node` has not finished (pending, ready, running or failed), so
-    it runs again on resume and its lambdas would be called again then.
-    """
-    return node.status is not NodeStatus.DONE
-
-
 def _save_node(
-    node: Node, codec: Codec | None, found: list[Node]
+    node: Node, codec: Codec | None, found: list[Node], scope: SaveScope
 ) -> tuple[NodeState, list[EdgeState]]:
     """
     Saves one node and the edges to its children, slot by slot in the
@@ -158,15 +159,15 @@ def _save_node(
     Appends each Node met while encoding to `found`.
     """
     uuid = node.uuid
+    scope.owner = node
     try:
         task_name = TaskRegistry.name_of(node.coroutine)
     except UnregisteredTaskError as exc:
         raise _unregistered_task_error(uuid, node.coroutine) from exc
-    later = _runs_later(node)
-    kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found, later)
-    saved_output = _save_value(uuid, "output", _output_of(node), codec, found)
+    kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found, scope)
+    saved_output = _save_value(uuid, "output", _output_of(node), codec, found, scope)
     hooks = {
-        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found, later)
+        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found, scope)
         for slot in _NODE_HOOK_SLOTS
     }
     edges = []
@@ -176,7 +177,7 @@ def _save_node(
         if child.uuid in node._forward_map:
             forward, prop = node._forward_map[child.uuid]
             slot = f"on_before_forward[{child.uuid!r}]"
-            on_before_forward = _save_hook(uuid, slot, prop, codec, found, later)
+            on_before_forward = _save_hook(uuid, slot, prop, codec, found, scope)
         edges.append(
             EdgeState(
                 parent=uuid,
@@ -209,14 +210,14 @@ def _check_value(
     codec: Codec | None,
     found: list[Node],
     problems: list[Exception],
-    runs_later: bool = False,
+    scope: SaveScope,
 ) -> None:
     """
     `_save_value()` that appends its UnserializableValueError to `problems`
     instead of raising. Nodes met before a failing path stay in `found`.
     """
     try:
-        _save_value(uuid, slot, value, codec, found, runs_later)
+        _save_value(uuid, slot, value, codec, found, scope)
     except UnserializableValueError as exc:
         problems.append(exc)
 
@@ -228,7 +229,7 @@ def _check_hook(
     codec: Codec | None,
     found: list[Node],
     problems: list[Exception],
-    runs_later: bool = False,
+    scope: SaveScope,
 ) -> None:
     """
     Checks one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or
@@ -243,7 +244,7 @@ def _check_hook(
     except UnregisteredTaskError:
         problems.append(_unregistered_hook_error(uuid, slot, callback))
     _check_value(
-        uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems, runs_later
+        uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems, scope
     )
 
 
@@ -289,6 +290,7 @@ def _check_node(
     found: list[Node],
     ran: set[str | None],
     problems: list[Exception],
+    scope: SaveScope,
 ) -> None:
     """
     Checks one node slot by slot, in the order `_save_node()` saves them,
@@ -296,22 +298,22 @@ def _check_node(
     each Node met while encoding to `found`.
     """
     uuid = node.uuid
+    scope.owner = node
     try:
         TaskRegistry.name_of(node.coroutine)
     except UnregisteredTaskError:
         problems.append(_unregistered_task_error(uuid, node.coroutine))
-    later = _runs_later(node)
-    _check_value(uuid, "kwargs", node.kwargs, codec, found, problems, later)
-    _check_value(uuid, "output", _output_of(node), codec, found, problems)
+    _check_value(uuid, "kwargs", node.kwargs, codec, found, problems, scope)
+    _check_value(uuid, "output", _output_of(node), codec, found, problems, scope)
     for slot in _NODE_HOOK_SLOTS:
-        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems, later)
+        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems, scope)
     for child in node.children:
         target = node._forward_map.get(child.uuid)
         if target is None:
             continue
         name, prop = target
         slot = f"on_before_forward[{child.uuid!r}]"
-        _check_hook(uuid, slot, prop, codec, found, problems, later)
+        _check_hook(uuid, slot, prop, codec, found, problems, scope)
         _check_forward(node, child, name, ran, problems)
 
 
@@ -368,6 +370,67 @@ def _restore_value(
             node=uuid,
             slot=slot,
         ) from exc
+
+
+def _placeholders(
+    value: Any, path: str, seen: set[int]
+) -> Iterator[tuple[str, PendingLambda]]:
+    """Each `PendingLambda` inside `value`, with its path, depth first."""
+    if isinstance(value, PendingLambda):
+        yield path, value
+    elif type(value) in (dict, list, tuple) and id(value) not in seen:
+        seen.add(id(value))
+        items = value.items() if type(value) is dict else enumerate(value)
+        for key, item in items:
+            label = repr(key) if type(value) is dict else key
+            yield from _placeholders(item, f"{path}[{label}]", seen)
+
+
+def _pending_in(node: Node) -> Iterator[tuple[str, str, PendingLambda]]:
+    """
+    Each `(slot, path, marker)` for a `PendingLambda` in the kwargs, the hook
+    kwargs and the `on_before_forward` kwargs of `node`, in the order a save
+    writes them.
+    """
+    for path, marker in _placeholders(node.kwargs, "$", set()):
+        yield "kwargs", path, marker
+    for slot in _NODE_HOOK_SLOTS:
+        hook = getattr(node, slot)
+        if hook is not None:
+            for path, marker in _placeholders(hook[1] or {}, "$", set()):
+                yield f"{slot}.kwargs", path, marker
+    for child in node.children:
+        target = node._forward_map.get(child.uuid)
+        if target is not None and target[1] is not None:
+            slot = f"on_before_forward[{child.uuid!r}].kwargs"
+            for path, marker in _placeholders(target[1][1] or {}, "$", set()):
+                yield slot, path, marker
+
+
+def _pending_lambda_error(
+    uuid: str, slot: str, path: str, marker: PendingLambda, action: str = "restore"
+) -> PendingLambdaError:
+    """The error for a `{"$lambda": ...}` marker in a node that can run again."""
+    names = ", ".join(repr(read) for read in marker.reads)
+    return PendingLambdaError(
+        f"Cannot {action} node {uuid!r}, {slot}: the lambda at {path} read "
+        f"node(s) {names} while the value could still change (they had not "
+        f"finished, or a cycle runs them or this node again), so it cannot be "
+        f"rebuilt from this save. Forward the value with "
+        f"connect(..., forward=...), use the exact form lambda: other.output, "
+        f"or restore a save taken after {names} finished.",
+        path=path,
+        node=uuid,
+        slot=slot,
+        reads=list(marker.reads),
+    )
+
+
+def _refuse_placeholders(nodes: list[Node], action: str) -> None:
+    """Raises PendingLambdaError for the first placeholder in `nodes`."""
+    for node in nodes:
+        for slot, path, marker in _pending_in(node):
+            raise _pending_lambda_error(node.uuid, slot, path, marker, action)
 
 
 def _restore_hook(
@@ -632,6 +695,9 @@ class TreeExecutor(Generic[N]):
         # ? REASON: restore() built this executor from a state saved while the
         # run was RUNNING (a crash save). resume() accepts it once.
         self._restored_running = False
+        # ? REASON: restore() put a PendingLambda placeholder in some node;
+        # then each node is checked before it runs.
+        self._has_placeholders = False
         # ? REASON: True while run(), resume() or yielding() is driving the
         # workers, so stop_tree() knows whether a run end will log `cancelled`.
         self._in_call = False
@@ -757,11 +823,19 @@ class TreeExecutor(Generic[N]):
         still running is saved as `ready`. `codec` encodes values that are not
         JSON data; when it is None, the executor's own `codec` is used.
 
-        A lambda (any plain function) in kwargs or hook kwargs is called and
-        its value saved. For a node that has not finished (it runs again on
-        resume), the lambda must return a `Node`; any other value, or an
-        exception, raises UnserializableValueError, because the node would
-        compute that value later. Forward such values with `connect()`.
+        A lambda (any plain function) in kwargs, hook kwargs or
+        `on_before_forward` kwargs is called once, and the nodes whose
+        `output` or `aggregated_output` it reads are recorded. The output of
+        a node that is not done or is on a cycle is not final: reading it
+        gives a stand-in that raises on any use. If the lambda read one node
+        of the tree and returned that read untouched, it is saved as
+        `{"$output_of": uuid}`. Else, if it read an output that is not final
+        (or its node is on a cycle and it read any node), also when it then
+        raised, it is saved as `{"$lambda": {"reads": [...]}}`, which
+        `restore()` refuses on a node that can run again. Else its value is
+        saved; an exception raises UnserializableValueError. Reads of other
+        attributes or of outside state are not recorded: such a value is
+        saved as it is now.
 
         Raises:
             UnserializableNodeError: a coroutine or hook is not registered, or
@@ -775,6 +849,7 @@ class TreeExecutor(Generic[N]):
         nodes: dict[str, NodeState] = {}
         saved: dict[str, Node] = {}
         edges: list[EdgeState] = []
+        scope = SaveScope(self._roots)
         queue: deque[Node] = deque(self._roots)
         while queue:
             node = queue.popleft()
@@ -784,7 +859,7 @@ class TreeExecutor(Generic[N]):
                     raise _duplicate_uuid_error(node.uuid)
                 continue
             found: list[Node] = []
-            nodes[node.uuid], node_edges = _save_node(node, codec, found)
+            nodes[node.uuid], node_edges = _save_node(node, codec, found, scope)
             saved[node.uuid] = node
             edges.extend(node_edges)
             queue.extend(node.children)
@@ -818,7 +893,9 @@ class TreeExecutor(Generic[N]):
         `events`) and the child's coroutine accepts it.
 
         Like `snapshot()`, it calls each lambda in a visited node's kwargs or
-        hook kwargs once per call.
+        hook kwargs once per call, and reports what `snapshot()` would raise.
+        A lambda that read a node that has not finished is not a problem: it
+        is saved as a `{"$lambda": ...}` marker, and the run goes on.
 
         It checks the tree as it is when called. It cannot see what the run
         will produce: an output that cannot be encoded, a hook that connects
@@ -835,6 +912,7 @@ class TreeExecutor(Generic[N]):
         ran = {event.node for event in self._events if event.type == "node_started"}
         seen: dict[str, Node] = {}
         reported: set[int] = set()  # ? REASON: each duplicate node reported once
+        scope = SaveScope(self._roots)
         queue: deque[Node] = deque(self._roots)
         while queue:
             node = queue.popleft()
@@ -846,7 +924,7 @@ class TreeExecutor(Generic[N]):
                 continue
             seen[node.uuid] = node
             found: list[Node] = []
-            _check_node(node, codec, found, ran, problems)
+            _check_node(node, codec, found, ran, problems, scope)
             queue.extend(node.children)
             queue.extend(found)
         if problems:
@@ -889,6 +967,14 @@ class TreeExecutor(Generic[N]):
             UnregisteredTaskError: a task or hook name is not registered.
             UnserializableValueError: a value cannot be decoded; `node` and
                 `slot` say where it is.
+            PendingLambdaError: the state can go on (created, running,
+                paused or failed) and a node that can run again (not done,
+                or on a cycle) holds a `{"$lambda": ...}` marker, or any node
+                holds one in its `on_connect` / `on_disconnect` kwargs. Such
+                a lambda cannot be rebuilt. A completed, cancelled or pausing
+                state restores with the markers as placeholders, for
+                inspection; `run()` then refuses them. A subclass of
+                UnserializableValueError.
         """
         _check_on_checkpoint(on_checkpoint)
         _check_structure(state)
@@ -899,6 +985,21 @@ class TreeExecutor(Generic[N]):
             _fill_node(nodes[uuid], saved, nodes, codec)
         for edge in state.edges:
             _wire_edge(edge, nodes, codec)
+        # ? REASON: after the edges, so cycles are known. A node that can run
+        # again (not done, or on a cycle) cannot use a lambda that was saved
+        # as a marker. A run that cannot go on (completed, cancelled,
+        # pausing) is restored for inspection with its placeholders; run()
+        # on it refuses them. on_connect and on_disconnect run whenever a hook
+        # connects or disconnects a node, so they count for every node.
+        if RunStatus(state.status) in _CAN_GO_ON:
+            scope = SaveScope(nodes.values())
+            for node in nodes.values():
+                for slot, path, marker in _pending_in(node):
+                    if scope.pending(node) or slot in _CONNECT_HOOK_SLOTS:
+                        raise _pending_lambda_error(node.uuid, slot, path, marker)
+        has_placeholders = any(
+            next(_pending_in(node), None) is not None for node in nodes.values()
+        )
         executor = cls(
             uuid=state.run_id,
             description=state.description,
@@ -908,6 +1009,7 @@ class TreeExecutor(Generic[N]):
             codec=codec,
         )
         executor._status = RunStatus(state.status)
+        executor._has_placeholders = has_placeholders
         executor._restored_running = executor._status is RunStatus.RUNNING
         for saved_error in state.errors:
             error = RestoredError(
@@ -1012,6 +1114,11 @@ class TreeExecutor(Generic[N]):
             try:
                 try:
                     self.__log("node_started", node.uuid)
+                    if self._has_placeholders:
+                        # ? REASON: a node that a hook queued later (for
+                        # example by connecting it again) must not get a
+                        # placeholder as an argument.
+                        _refuse_placeholders([node], "run")
                     # Run the node
                     logger.info(
                         f"{'|   ' * node.metadata.level}\033[4m\033[93mRunning\033[0m {node}"
@@ -1156,7 +1263,8 @@ class TreeExecutor(Generic[N]):
 
         Any Exception (from the hook, from `snapshot()`, or because the hook
         returned something not awaitable) is recorded in `errors` with no
-        node, logged, and stops the tree like a node error. A `Pause` raised
+        node, logged, appended as a `checkpoint_failed` event (data: `type`,
+        `message`), and stops the tree like a node error. A `Pause` raised
         by the hook cannot pause the run; it is recorded as a RuntimeError.
         Returns False when the call failed, True otherwise.
         """
@@ -1173,6 +1281,10 @@ class TreeExecutor(Generic[N]):
             except Exception as e:  # noqa: BLE001 - a failing save stops the tree like a node error
                 self._errors.append(e)
                 logger.error(f"Checkpoint failed: {e}", exc_info=True)
+                self.__log(
+                    "checkpoint_failed",
+                    data={"type": type(e).__name__, "message": str(e)},
+                )
                 self._stop.set()
                 return False
         return True
@@ -1304,6 +1416,8 @@ class TreeExecutor(Generic[N]):
         self.__check_can_run("run")
         if self._on_checkpoint is not None:
             self.validate()
+        # ? REASON: run() starts every node again, done ones too.
+        _refuse_placeholders(_graph_nodes(self._roots), "run")
         levels = []
         for root in self._roots:
             levels.append(root.metadata.level)
@@ -1373,6 +1487,10 @@ class TreeExecutor(Generic[N]):
             )
         if self._on_checkpoint is not None:
             self.validate()
+        scope = SaveScope(self._roots)
+        _refuse_placeholders(
+            [n for n in _graph_nodes(self._roots) if scope.pending(n)], "run"
+        )
         # ? REASON: read the clock before anything changes, so a failing clock
         # leaves the executor untouched.
         resumed_at = self._now()
@@ -1448,6 +1566,7 @@ class TreeExecutor(Generic[N]):
         self.__check_can_run("yielding")
         if self._on_checkpoint is not None:
             self.validate()
+        _refuse_placeholders(_graph_nodes(self._roots), "run")
         levels = []
         for root in self._roots:
             levels.append(root.metadata.level)

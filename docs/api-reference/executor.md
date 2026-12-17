@@ -173,6 +173,7 @@ Event types:
 | `"node_started"` | uuid | `None` | A worker starts a node. Once per run of the node, so a node re-run in a cycle gets one per run. |
 | `"node_finished"` | uuid | `{"runtime": float}` | The node's run, including its `on_after_run` hook, returned. `runtime` is this run's seconds (`node.metadata.runtime`). |
 | `"node_failed"` | uuid | `{"type": str, "message": str}` | The node's run raised: `type` is the exception class name, `message` is `str(exception)`. |
+| `"checkpoint_failed"` | `None` | `{"type": str, "message": str}` | An `on_checkpoint` save could not be taken (`snapshot()` raised) or the hook raised. The error is also in `errors`, and the run ends `failed`. |
 | `"completed"` / `"failed"` / `"cancelled"` | `None` | `None` | The run ended; the type is `executor.status.value`. |
 
 Rules:
