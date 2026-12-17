@@ -50,34 +50,118 @@ N = TypeVar("N")
 
 _AUTO_FORWARD_SENTINEL = object()
 
-# ? REASON: a save calls each lambda in kwargs while this holds a list; the
-# `output` and `aggregated_output` getters append (node, value) to it, so the
+
+class PendingOutputUsed(Exception):
+    """
+    Raised inside a save-time lambda call when the lambda uses the output of
+    a node whose output is not final yet (see `PendingOutput`). The save
+    then stores the lambda as a `{"$lambda": ...}` marker. Never raised
+    outside a save.
+    """
+
+
+class PendingOutput:
+    """
+    What `Node.output` and `Node.aggregated_output` return while a save calls
+    a lambda, for a node whose output is not final (it has not finished, or
+    it can run again). Each read gives a new one. Every use of it (truth
+    value, attribute, item, comparison, iteration, `str()`, arithmetic,
+    hashing...) raises `PendingOutputUsed`, so a lambda that only returns it
+    untouched is the exact `lambda: node.output` form. It exists only during
+    that call; the save never stores it.
+    """
+
+    __slots__ = ("_node_uuid",)
+
+    def __init__(self, node_uuid: str) -> None:
+        object.__setattr__(self, "_node_uuid", node_uuid)
+
+    def __repr__(self) -> str:
+        return f"<pending output of node {self._node_uuid!r}>"
+
+    def __getattr__(self, name: str) -> Any:
+        _refuse_pending(self)
+
+
+def _refuse_pending(proxy: PendingOutput, *args: Any, **kwargs: Any) -> Any:
+    raise PendingOutputUsed(
+        f"the output of node {object.__getattribute__(proxy, '_node_uuid')!r} "
+        f"is not final yet, so a save cannot use it."
+    )
+
+
+for _name in (
+    "__bool__ __len__ __iter__ __next__ __reversed__ __contains__ __getitem__ "
+    "__setitem__ __delitem__ __eq__ __ne__ __lt__ __le__ __gt__ __ge__ "
+    "__hash__ __str__ __format__ __bytes__ __int__ __float__ __complex__ "
+    "__index__ __round__ __trunc__ __floor__ __ceil__ __abs__ __neg__ __pos__ "
+    "__invert__ __call__ __enter__ __exit__ __await__ __aiter__ __anext__ "
+    "__setattr__ __delattr__ __getstate__ __reduce__ __reduce_ex__ "
+    "__copy__ __deepcopy__ __fspath__ __buffer__"
+).split() + [
+    f"__{prefix}{op}__"
+    for op in (
+        "add sub mul matmul truediv floordiv mod divmod pow lshift rshift and xor or"
+    ).split()
+    for prefix in ("", "r", "i")
+]:
+    setattr(PendingOutput, _name, _refuse_pending)
+del _name
+
+
+class _ReadTracker:
+    """The reads of one save-time lambda call, and which nodes get a
+    `PendingOutput` instead of their output."""
+
+    __slots__ = ("pending", "reads")
+
+    def __init__(self, pending: Callable[["Node"], bool]) -> None:
+        self.reads: list[tuple[Node, Any]] = []
+        self.pending = pending
+
+
+# ? REASON: a save calls each lambda in kwargs while this holds a tracker; the
+# `output` and `aggregated_output` getters record (node, value) in it, so the
 # save knows which nodes the lambda read. None outside a save: no cost.
-_output_reads: ContextVar[list[tuple["Node", Any]] | None] = ContextVar(
+_output_reads: ContextVar[_ReadTracker | None] = ContextVar(
     "grafo_output_reads", default=None
 )
 _READ_FAILED = object()  # ? REASON: the value of a read that raised
 
 
+def _not_done(node: "Node") -> bool:
+    return node.status is not NodeStatus.DONE
+
+
 @contextmanager
-def track_output_reads() -> Iterator[list[tuple["Node", Any]]]:
+def track_output_reads(
+    pending: Callable[["Node"], bool] = _not_done,
+) -> Iterator[list[tuple["Node", Any]]]:
     """
     Records, in the yielded list, each `(node, value)` read through
-    `Node.output` or `Node.aggregated_output` inside the block. A read that
+    `Node.output` or `Node.aggregated_output` inside the block. For a node
+    where `pending(node)` is true (by default: not done), the read returns,
+    and records, a new `PendingOutput` instead of the output. A read that
     raised is recorded with a value that is no real output.
     """
-    reads: list[tuple[Node, Any]] = []
-    token = _output_reads.set(reads)
+    tracker = _ReadTracker(pending)
+    token = _output_reads.set(tracker)
     try:
-        yield reads
+        yield tracker.reads
     finally:
         _output_reads.reset(token)
 
 
-def _note_read(node: "Node", value: Any) -> None:
-    reads = _output_reads.get()
-    if reads is not None:
-        reads.append((node, value))
+def _read(node: "Node", value: Any) -> Any:
+    """The value a getter returns: `value`, or a `PendingOutput` during a
+    save-time lambda call for a node whose output is not final."""
+    tracker = _output_reads.get()
+    if tracker is None:
+        return value
+    if value is not _READ_FAILED and tracker.pending(node):
+        value = PendingOutput(node.uuid)
+    tracker.reads.append((node, value))
+    return value
 
 
 class Node(Generic[N]):
@@ -217,22 +301,20 @@ class Node(Generic[N]):
     @property
     def output(self) -> N | None:
         if inspect.isasyncgenfunction(self.coroutine):
-            _note_read(self, _READ_FAILED)
+            _read(self, _READ_FAILED)
             raise NotAsyncCallableError(
                 "Node contains a yielding coroutine. Use `aggregated_output` instead."
             )
-        _note_read(self, self._output)
-        return self._output
+        return _read(self, self._output)
 
     @property
     def aggregated_output(self) -> list[N]:
         if not inspect.isasyncgenfunction(self.coroutine):
-            _note_read(self, _READ_FAILED)
+            _read(self, _READ_FAILED)
             raise NotAsyncCallableError(
                 "Node does not contain a yielding coroutine. Use `output` instead."
             )
-        _note_read(self, self._aggregated_output)
-        return self._aggregated_output
+        return _read(self, self._aggregated_output)
 
     def _add_event(self, event: asyncio.Event):
         """
