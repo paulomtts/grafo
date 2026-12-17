@@ -395,6 +395,9 @@ class Node(Generic[N]):
         """
         Asynchronously runs the coroutine of in this node.
         """
+        # ? REASON: each run collects its own chunks; a run again after a
+        # failure, a Pause or a restore must not append to the earlier list.
+        self._aggregated_output = []
         try:
             start_time = time.perf_counter()
             self._is_running = True
