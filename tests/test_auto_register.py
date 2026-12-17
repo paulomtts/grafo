@@ -13,12 +13,14 @@ import re
 import subprocess
 import sys
 import textwrap
+import threading
 import types
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import grafo
 from grafo import (
     HookRegistry,
     Node,
@@ -101,6 +103,59 @@ async def as_main() -> str:
 
 
 as_main.__module__ = "__main__"
+
+
+def _logged(fn: Any) -> Any:
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return ("logged", await fn(*args, **kwargs))
+
+    return wrapper
+
+
+logged_fetch = _logged(fetch_orders)  # copies module and qualname of fetch_orders
+
+
+def _retry(times: int) -> Any:
+    def decorate(fn: Any) -> Any:
+        @functools.wraps(fn)
+        async def wrapper() -> str:
+            return f"retry {times}"
+
+        return wrapper
+
+    return decorate
+
+
+fast_fetch = _retry(1)(other_fetch)
+slow_fetch = _retry(5)(other_fetch)
+
+for _n in (1, 2):
+
+    async def looped(_n: int = _n) -> int:
+        return _n
+
+    globals()[f"looped{_n}"] = looped
+
+
+async def elsewhere() -> None:
+    return None
+
+
+elsewhere.__module__ = "grafo_no_such_module_for_tests"
+
+
+def drop_tables(**kwargs: Any) -> None:  # a sync helper, never a hook
+    raise AssertionError("must never be called")
+
+
+async def _drop_everything(**kwargs: Any) -> None:
+    raise AssertionError("must never be called")
+
+
+class Admin:
+    def reset(**kwargs: Any) -> None:  # sync, in a class body
+        raise AssertionError("must never be called")
 
 
 # --- default: exactly 0.5.0 ------------------------------------------------
@@ -228,21 +283,36 @@ def test_name_clash_raises_naming_both_and_changes_nothing():
     assert TaskRegistry._registry == {auto_name(fetch_orders): other_fetch}
 
 
-def test_redefinition_replaces_the_entry():
-    # The same module-level function defined again (importlib.reload, a
-    # re-run notebook cell): same module and qualname, a new object.
+def redefine(fn: Any) -> Any:
+    """A new function object with the same code, module and qualname."""
+    again = types.FunctionType(fn.__code__, fn.__globals__, fn.__name__)
+    again.__qualname__ = fn.__qualname__
+    return again
+
+
+def test_redefinition_replaces_the_entry(monkeypatch):
+    # importlib.reload or a re-run notebook cell: the module now holds a new
+    # function object with the same module and qualname.
     TaskRegistry.register(auto_name(fetch_orders), fetch_orders)
-    redefined = types.FunctionType(
-        fetch_orders.__code__, fetch_orders.__globals__, "fetch_orders"
-    )
-    redefined.__qualname__ = fetch_orders.__qualname__
-    assert redefined is not fetch_orders
+    redefined = redefine(fetch_orders)
+    monkeypatch.setattr(THIS_MODULE, "fetch_orders", redefined)
     ex = TreeExecutor(roots=[Node(redefined, uuid="a")], auto_register=True)
 
     state = ex.snapshot()
 
-    assert state.nodes["a"].task == auto_name(fetch_orders)
-    assert TaskRegistry.get(auto_name(fetch_orders)) is redefined
+    assert state.nodes["a"].task == auto_name(redefined)
+    assert TaskRegistry.get(auto_name(redefined)) is redefined
+
+
+def test_stale_definition_does_not_replace_the_reachable_one():
+    TaskRegistry.register(auto_name(fetch_orders), fetch_orders)
+    stale = redefine(fetch_orders)  # not what the module holds
+    ex = TreeExecutor(roots=[Node(stale, uuid="a")], auto_register=True)
+
+    with pytest.raises(UnserializableNodeError, match="not the function found"):
+        ex.snapshot()
+
+    assert TaskRegistry._registry == {auto_name(fetch_orders): fetch_orders}
 
 
 # --- functions that cannot get an automatic name --------------------------
@@ -635,3 +705,217 @@ def test_guide_auto_register_files_run_in_two_processes(tmp_path: Path):
     for script in ("start.py", "resume.py"):
         printed = run_script(tmp_path / script).splitlines()
         assert printed == expected_output(files[script]), script
+
+
+# --- review fixes ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fn", "expected"),
+    [
+        (logged_fetch, "fetch_orders"),
+        (fast_fetch, "other_fetch"),
+        (slow_fetch, "other_fetch"),
+        (globals()["looped1"], "looped"),
+    ],
+    ids=["wraps", "factory_fast", "factory_slow", "loop_first"],
+)
+def test_function_not_reachable_at_its_name_is_refused(fn, expected):
+    ex = TreeExecutor(roots=[Node(fn, uuid="a")], auto_register=True)
+
+    with pytest.raises(UnserializableNodeError) as info:
+        ex.snapshot()
+
+    message = str(info.value)
+    assert f"{__name__}.{expected}" in message
+    assert "not the function found" in message
+    assert "wrapped or generated" in message
+    assert "@grafo.task('name')" in message
+    assert TaskRegistry._registry == {}
+
+
+def test_wrapper_and_original_never_share_a_name():
+    ex = TreeExecutor(
+        roots=[Node(fetch_orders, uuid="a"), Node(logged_fetch, uuid="b")],
+        auto_register=True,
+    )
+    with pytest.raises(ValidationError) as info:
+        ex.validate()
+    assert [(p.node, p.slot) for p in info.value.problems] == [("b", "coroutine")]
+    assert TaskRegistry._registry == {auto_name(fetch_orders): fetch_orders}
+
+
+def test_last_function_made_in_a_loop_is_reachable():
+    last = globals()["looped2"]
+    ex = TreeExecutor(roots=[Node(last, uuid="a")], auto_register=True)
+    assert ex.snapshot().nodes["a"].task == f"{__name__}.looped"
+
+
+def test_function_whose_module_is_not_loaded_is_refused():
+    ex = TreeExecutor(roots=[Node(elsewhere, uuid="a")], auto_register=True)
+    with pytest.raises(UnserializableNodeError, match="not imported"):
+        ex.snapshot()
+    assert "grafo_no_such_module_for_tests" not in sys.modules
+
+
+async def _template() -> int:
+    return 0
+
+
+def function_in(module: types.ModuleType, name: str) -> Any:
+    """A new async function defined (for Grafo) at `module.name`."""
+    fn = types.FunctionType(_template.__code__, vars(module), name)
+    fn.__qualname__ = name
+    fn.__module__ = module.__name__
+    return fn
+
+
+def test_concurrent_saves_from_threads(monkeypatch):
+    module = types.ModuleType("grafo_race_module")
+    for i in range(1200):
+        vars(module)[f"f{i}"] = function_in(module, f"f{i}")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    # Switch threads very often, so a save iterates the registry while
+    # another thread adds to it.
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    errors: list[BaseException] = []
+    start = threading.Barrier(4)
+
+    def worker(first: int) -> None:
+        start.wait()
+        try:
+            for i in range(first, 1200, 4):
+                fn = vars(module)[f"f{i}"]
+                ex = TreeExecutor(roots=[Node(fn, uuid=f"n{i}")], auto_register=True)
+                ex.snapshot()
+                ex.validate()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(k,)) for k in range(4)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        sys.setswitchinterval(interval)
+
+    assert errors == []
+    assert len(TaskRegistry._registry) == 1200
+
+
+def tampered(slot_name: str, value: str) -> RunState:
+    state = saved_run()
+    data = state.to_dict()
+    if slot_name == "task":
+        data["nodes"]["a"]["task"] = value
+    else:
+        data["nodes"]["a"]["hooks"]["on_after_run"]["hook"] = value
+    TaskRegistry.clear()
+    HookRegistry.clear()
+    return RunState.from_dict(data)
+
+
+@pytest.mark.parametrize(
+    ("slot_name", "value"),
+    [
+        ("hook", f"{__name__}.drop_tables"),
+        ("hook", f"{__name__}.Admin.reset"),
+        ("task", f"{__name__}.make_closure"),
+        ("task", f"{__name__}.auto_name"),
+    ],
+)
+def test_restore_matches_only_async_functions(slot_name, value):
+    state = tampered(slot_name, value)
+    with pytest.raises(UnregisteredTaskError, match="given modules"):
+        TreeExecutor.restore(state, auto_register_from=[THIS_MODULE])
+
+
+def test_restore_can_pick_among_async_functions_of_given_modules():
+    # The allow-list is every async function of the modules you pass.
+    state = tampered("hook", f"{__name__}._drop_everything")
+    ex = TreeExecutor.restore(state, auto_register_from=[THIS_MODULE])
+    assert ex.roots[0].on_after_run is not None
+    assert ex.roots[0].on_after_run[0] is _drop_everything
+
+
+PROXY_READS: list[str] = []
+
+
+class _Proxy:
+    @property  # type: ignore[misc]
+    def __class__(self):
+        PROXY_READS.append("__class__")
+        raise RuntimeError("Working outside of application context.")
+
+
+class _Masquerade:
+    @property  # type: ignore[misc]
+    def __class__(self):
+        return types.FunctionType
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("must never be called")
+
+
+def test_module_scan_never_reads_class_of_values(monkeypatch):
+    module = types.ModuleType("grafo_proxy_module")
+    vars(module)["job"] = function_in(module, "job")
+    masq = _Masquerade()
+    masq.__dict__.update(__module__=module.__name__, __qualname__="job2")
+    vars(module).update(current_app=_Proxy(), job2=masq, mock=object())
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    state = TreeExecutor(
+        roots=[Node(vars(module)["job"], uuid="a")], auto_register=True
+    ).snapshot()
+    data = state.to_dict()
+    data["nodes"]["a"]["task"] = "grafo_proxy_module.job2"
+    TaskRegistry.clear()
+    PROXY_READS.clear()
+
+    with pytest.raises(UnregisteredTaskError):
+        TreeExecutor.restore(RunState.from_dict(data), auto_register_from=[module])
+    restored = TreeExecutor.restore(state, auto_register_from=[module])
+
+    assert restored.roots[0].coroutine is vars(module)["job"]
+    assert PROXY_READS == []
+
+
+def test_masquerading_coroutine_is_refused_without_calling_it():
+    masq = _Masquerade()
+    masq.__dict__.update(__module__=__name__, __qualname__="fetch_orders")
+    ex = TreeExecutor(roots=[Node(masq, uuid="a")], auto_register=True)
+    with pytest.raises(UnserializableNodeError, match="not a plain function"):
+        ex.snapshot()
+
+
+def test_explicit_name_replaces_an_automatic_entry():
+    state = saved_run()  # fetch_orders saved under its automatic name
+
+    grafo.task("orders.fetch")(fetch_orders)
+
+    assert TaskRegistry._registry == {"orders.fetch": fetch_orders}
+    TaskRegistry.clear()
+    HookRegistry.clear()
+    grafo.task("orders.fetch")(fetch_orders)
+    restored = TreeExecutor.restore(state, auto_register_from=[THIS_MODULE])
+    assert restored.roots[0].coroutine is fetch_orders
+    assert restored.snapshot().nodes["a"].task == "orders.fetch"
+
+
+def test_explicit_rules_unchanged_between_explicit_entries():
+    grafo.task("one")(fetch_orders)
+    with pytest.raises(ValueError, match="already registered"):
+        grafo.task("two")(fetch_orders)
+    with pytest.raises(ValueError, match="already registered"):
+        grafo.task("one")(other_fetch)
+
+
+def test_explicit_name_equal_to_automatic_entry_makes_it_explicit():
+    TreeExecutor(roots=[Node(fetch_orders, uuid="a")], auto_register=True).snapshot()
+    TaskRegistry.register(auto_name(fetch_orders), fetch_orders)
+    # Now explicit: a second explicit name for the same function raises.
+    with pytest.raises(ValueError, match="already registered"):
+        grafo.task("again")(fetch_orders)
