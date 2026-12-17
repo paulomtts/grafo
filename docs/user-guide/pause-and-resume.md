@@ -168,6 +168,8 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+`ex.pause()` does nothing while the status is `created`. `asyncio.create_task(ex.run())` only schedules the run; it starts at the next `await`. So call `pause()` only after the run has started (status `running`), as the sample does by waiting for the event first.
+
 ### `raise Pause()`
 
 A node can pause the run itself with `raise grafo.Pause()`, from its coroutine or from one of its hooks. `Pause` is not an error. It means "I cannot go on yet":
@@ -227,6 +229,48 @@ More rules:
 - `run()` returns only the results made before the pause.
 - A pause is not an error: `ex.errors` stays empty.
 - A yielding node that raises `Pause` ends its stream there. The chunks it already yielded stay in the results.
+
+### Nested trees
+
+A node's coroutine can run its own `TreeExecutor`. The two trees are independent: the outer tree does not pause, save or resume the inner one, and the inner one does not pause the outer one. If the inner run ends `paused`, the outer node must check `inner.status` and raise `Pause` itself. On resume, the outer node runs again from its start, so it builds and runs the inner tree again:
+
+```python
+import asyncio
+
+import grafo
+from grafo import Node, Pause, RunStatus, TreeExecutor
+
+READY = {"approved": False}
+
+
+@grafo.task("nested_inner_step")
+async def nested_inner_step() -> str:
+    if not READY["approved"]:
+        raise Pause()
+    return "inner done"
+
+
+@grafo.task("nested_outer_step")
+async def nested_outer_step() -> str:
+    inner = TreeExecutor(roots=[Node(nested_inner_step, uuid="inner-step")])
+    await inner.run()
+    if inner.status is RunStatus.PAUSED:
+        raise Pause()  # pass the pause on to the outer tree
+    return "outer done"
+
+
+async def main() -> None:
+    outer = TreeExecutor(roots=[Node(nested_outer_step, uuid="outer-step")])
+    await outer.run()
+    print(outer.status.value)  # -> paused
+
+    READY["approved"] = True
+    results = await outer.resume()
+    print(outer.status.value, results[0].output)  # -> completed outer done
+
+
+asyncio.run(main())
+```
 
 ## Resume a Run
 
@@ -525,6 +569,7 @@ The rules:
 
 - `on_checkpoint` is an `async` function that takes a `RunState`. Grafo awaits it after every `node_finished` and `node_failed` event, and once when the run ends (`paused`, `completed`, `failed` or `cancelled`).
 - Two calls never overlap. A slow save slows the tree.
+- Each call gets a full snapshot of the whole tree and the whole event log, so its cost grows with the size of the tree. For 1000 nodes, the saves take about 5 seconds in total. For a big tree, save less often in your function: for example only when `state.status` is `paused`, `failed` or `completed`, or on every Nth call.
 - If the function raises, the error goes into `ex.errors` (with no node) and the run fails, as for a node error.
 - When `on_checkpoint` is set, `run()`, `yielding()` and `resume()` call `validate()` first. A tree that cannot be saved fails with `ValidationError` before any node starts.
 - The checkpoint uses the executor's codec: `TreeExecutor(..., codec=...)`. Without one, a tree whose values are not JSON fails `validate()`. See [The codec](#the-codec).
