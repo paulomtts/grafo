@@ -1194,14 +1194,32 @@ class TreeExecutor(Generic[N]):
         if self._status in (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSING):
             self._status = RunStatus.CANCELLED
 
+    def __check_can_run(self, method: str) -> None:
+        """
+        Raises RunStatusError when `run()` or `yielding()` would start the
+        roots again over a run that is paused, pausing or still running.
+        CREATED, COMPLETED, FAILED and CANCELLED keep their 0.3.7 behaviour.
+        """
+        status = self._status
+        if status in (RunStatus.PAUSED, RunStatus.PAUSING, RunStatus.RUNNING):
+            raise RunStatusError(
+                f"Cannot call {method}() on run {self.name!r}: its status is "
+                f"{status.value!r}; call resume() to go on from where it stopped.",
+                status=status,
+            )
+
     async def run(self) -> list[Node[N] | Chunk[N]]:
         """C = TypeVar("C")
         Runs the tree with the specified number of workers.
 
         Raises:
+            RunStatusError: the status is PAUSED, PAUSING or RUNNING (for
+                example a run that `restore()` built from a paused save);
+                call `resume()` instead. Nothing changes.
             ValidationError: `on_checkpoint` is set and `validate()` found a
                 problem. Raised before any node starts; nothing changes.
         """
+        self.__check_can_run("run")
         if self._on_checkpoint is not None:
             self.validate()
         levels = []
@@ -1326,10 +1344,14 @@ class TreeExecutor(Generic[N]):
         Runs the tree with the specified number of workers and yields results as they are set.
 
         Raises:
+            RunStatusError: the status is PAUSED, PAUSING or RUNNING; call
+                `resume()` instead. Raised by the first `__anext__()`;
+                nothing changes.
             ValidationError: `on_checkpoint` is set and `validate()` found a
                 problem. Raised by the first `__anext__()`, before any node
                 starts; nothing changes.
         """
+        self.__check_can_run("yielding")
         if self._on_checkpoint is not None:
             self.validate()
         levels = []

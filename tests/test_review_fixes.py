@@ -10,8 +10,10 @@ import pytest
 from grafo import (
     HookRegistry,
     Node,
+    Pause,
     RunState,
     RunStatus,
+    RunStatusError,
     TaskRegistry,
     TreeExecutor,
 )
@@ -130,3 +132,63 @@ async def test_f5_resume_does_not_start_a_child_before_its_failed_parent_reruns(
 
     assert executor.status is RunStatus.COMPLETED, executor.errors
     assert c.output == "C saw 'P-DATA'"
+
+
+# --- F6: run() and yielding() refuse a paused, pausing or running run ---
+
+
+async def _paused_executor(ran: list[str]) -> TreeExecutor:
+    async def a_task():
+        ran.append("a")
+        return "a"
+
+    async def b_task():
+        ran.append("b")
+        raise Pause()
+
+    TaskRegistry.register("a_task", a_task)
+    TaskRegistry.register("b_task", b_task)
+    a = Node(a_task, uuid="a", timeout=5)
+    b = Node(b_task, uuid="b", timeout=5)
+    await a.connect(b)
+    executor = TreeExecutor(roots=[a])
+    await executor.run()
+    assert executor.status is RunStatus.PAUSED
+    return executor
+
+
+async def _consume(executor: TreeExecutor) -> list:
+    return [item async for item in executor.yielding()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [TreeExecutor.run, _consume], ids=["run", "yielding"])
+@pytest.mark.parametrize("restored", [False, True], ids=["live", "restored"])
+async def test_f6_run_on_a_paused_run_raises_and_says_resume(call, restored):
+    ran: list[str] = []
+    executor = await _paused_executor(ran)
+    if restored:
+        executor = TreeExecutor.restore(roundtrip(executor.snapshot()))
+    events = executor.events
+
+    with pytest.raises(RunStatusError, match="resume") as info:
+        await call(executor)
+
+    assert info.value.status is RunStatus.PAUSED
+    assert ran == ["a", "b"]
+    assert executor.events == events
+    assert executor.status is RunStatus.PAUSED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [RunStatus.RUNNING, RunStatus.PAUSING])
+async def test_f6_run_on_a_restored_running_or_pausing_save_raises(status):
+    ran: list[str] = []
+    executor = await _paused_executor(ran)
+    data = executor.snapshot().to_dict()
+    data["status"] = status.value
+    restored = TreeExecutor.restore(RunState.from_dict(data))
+
+    with pytest.raises(RunStatusError, match="resume"):
+        await restored.run()
+    assert ran == ["a", "b"]
