@@ -565,3 +565,619 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## The Saved JSON
+
+This is `ex.snapshot().to_dict()` for a two-node run that paused at its second node, `approve`, which raised `Pause`. The `runtime` values differ on each run.
+
+```json
+{
+  "schema": "grafo.run/1",
+  "run_id": "order-A-1",
+  "description": "Order A-1",
+  "status": "paused",
+  "saved_at": "2026-12-16T09:00:07Z",
+  "roots": [
+    "quote"
+  ],
+  "nodes": {
+    "quote": {
+      "task": "quote",
+      "status": "done",
+      "runs": 1,
+      "level": 0,
+      "timeout": 60.0,
+      "kwargs": {
+        "order_id": "A-1"
+      },
+      "output": 120,
+      "runtime": 0.0012,
+      "hooks": {}
+    },
+    "approve": {
+      "task": "approve",
+      "status": "ready",
+      "runs": 1,
+      "level": 1,
+      "timeout": 60.0,
+      "kwargs": {
+        "order_id": "A-1",
+        "total": 120
+      },
+      "output": null,
+      "runtime": 0.0001,
+      "hooks": {
+        "on_before_run": {
+          "hook": "notify",
+          "kwargs": {
+            "channel": "sales"
+          }
+        }
+      }
+    }
+  },
+  "edges": [
+    {
+      "from": "quote",
+      "to": "approve",
+      "forward": "total",
+      "on_before_forward": null
+    }
+  ],
+  "errors": [],
+  "events": [
+    {
+      "seq": 1,
+      "at": "2026-12-16T09:00:01Z",
+      "type": "run_started",
+      "node": null,
+      "data": null
+    },
+    {
+      "seq": 2,
+      "at": "2026-12-16T09:00:02Z",
+      "type": "node_started",
+      "node": "quote",
+      "data": null
+    },
+    {
+      "seq": 3,
+      "at": "2026-12-16T09:00:03Z",
+      "type": "node_finished",
+      "node": "quote",
+      "data": {
+        "runtime": 0.0012
+      }
+    },
+    {
+      "seq": 4,
+      "at": "2026-12-16T09:00:04Z",
+      "type": "node_started",
+      "node": "approve",
+      "data": null
+    },
+    {
+      "seq": 5,
+      "at": "2026-12-16T09:00:05Z",
+      "type": "pause_requested",
+      "node": null,
+      "data": {
+        "by": "approve"
+      }
+    },
+    {
+      "seq": 6,
+      "at": "2026-12-16T09:00:06Z",
+      "type": "paused",
+      "node": null,
+      "data": null
+    }
+  ]
+}
+```
+
+- `schema` is always `"grafo.run/1"`.
+- `nodes` maps each uuid to its task name, status, run count, level, timeout, kwargs, output, runtime and hooks.
+- `edges` lists each parent → child link, with the `forward` parameter and the `on_before_forward` hook.
+- `{"$node": "<uuid>"}` stands for a reference to a `Node`. `{"$codec": ...}` holds a value that the codec encoded.
+- All times are UTC ISO 8601 strings that end in `Z`.
+
+## The Event Log and `summary()`
+
+`ex.events` (and `state.events`) is the run's **event log**: an append-only list. Each event has `seq` (1, 2, 3, ...), `at` (a UTC time), `type`, `node` (a uuid, or `None` for run events) and `data`. See [events](../api-reference/executor.md#events) for the full rules.
+
+| `type` | `data` |
+|---|---|
+| `run_started` | `None` |
+| `node_started` | `None` |
+| `node_finished` | `{"runtime": float}` |
+| `node_failed` | `{"type": str, "message": str}` |
+| `pause_requested` | `{"by": "host"}` or `{"by": <node uuid>}` |
+| `paused` | `None` |
+| `resumed` | `None` |
+| `completed`, `failed`, `cancelled` | `None` |
+
+The log is saved with the run, survives `restore()`, and grows across resumes. Each attempt of a node has its own `node_started` event, followed by `node_finished` or `node_failed`.
+
+`state.summary(now=None)` computes run statistics from the event log only. Grafo has no other stats API. A pause or a run that is still open counts up to `now` (the current UTC time by default); a naive `now` raises `ValueError`.
+
+```python
+import asyncio
+from datetime import datetime, timedelta, timezone
+
+import grafo
+from grafo import Node, Pause, TreeExecutor
+
+
+class TickClock:
+    """A test clock: each reading is one minute after the last."""
+
+    def __init__(self) -> None:
+        self.now = datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        self.now += timedelta(minutes=1)
+        return self.now
+
+
+GATE = {"open": False}
+
+
+@grafo.task("summary_demo_gate")
+async def summary_demo_gate() -> str:
+    if not GATE["open"]:
+        raise Pause()
+    return "open"
+
+
+async def main() -> None:
+    ex = TreeExecutor(roots=[Node(summary_demo_gate, uuid="gate")], clock=TickClock())
+    await ex.run()
+    GATE["open"] = True
+    await ex.resume()
+
+    print([event.type for event in ex.events])
+    # -> ['run_started', 'node_started', 'pause_requested', 'paused', 'resumed', 'node_started', 'node_finished', 'completed']
+
+    summary = ex.snapshot().summary()
+    print(summary["status"], summary["started_at"])  # -> completed 2026-12-16T09:01:00Z
+    print(summary["pauses"])
+    # -> [{'paused_at': '2026-12-16T09:04:00Z', 'resumed_at': '2026-12-16T09:05:00Z', 'by': 'gate'}]
+    print(summary["running_seconds"], summary["paused_seconds"])  # -> 360.0 60.0
+    print(summary["nodes"]["gate"]["runs"])  # -> 2
+    print(summary["counts"])
+    # -> {'pending': 0, 'ready': 0, 'running': 0, 'done': 1, 'failed': 0}
+
+
+asyncio.run(main())
+```
+
+`summary()` returns:
+
+- `status` and `started_at`;
+- `pauses`: one entry per pause, with `paused_at`, `resumed_at` (`None` while still paused) and `by`;
+- `running_seconds` and `paused_seconds`;
+- `nodes`: per node, `runs`, `runtime` (the sum of its finished runs), `last_started_at` and `last_finished_at`;
+- `counts`: how many nodes are in each node status.
+
+## Check a Tree with `validate()`
+
+`ex.validate(codec=None)` checks the tree before any node runs. It raises one `ValidationError` whose `.problems` lists every problem it found:
+
+- a coroutine or hook that is not registered;
+- a kwarg (or a hook kwarg) that cannot be encoded;
+- a forward target that would fail: the child already has a kwarg of that name, or its coroutine has no such parameter.
+
+```python
+import asyncio
+
+import grafo
+from grafo import Node, TreeExecutor, ValidationError
+
+
+async def validate_demo_unregistered() -> int:
+    return 1
+
+
+@grafo.task("validate_demo_sink")
+async def validate_demo_sink(value: int, extra: object = None) -> int:
+    return value
+
+
+async def main() -> None:
+    root = Node(validate_demo_unregistered, uuid="root")
+    sink = Node(validate_demo_sink, kwargs={"extra": {1, 2}}, uuid="sink")
+    await root.connect(sink, forward="value")
+    sink.kwargs["value"] = 5  # now the forward would override this kwarg
+
+    try:
+        TreeExecutor(roots=[root]).validate()
+    except ValidationError as error:
+        print([(type(p).__name__, p.node, p.slot) for p in error.problems])
+        # -> [('UnserializableNodeError', 'root', 'coroutine'), ('ForwardingOverrideError', 'root', "forward['sink']"), ('UnserializableValueError', 'sink', 'kwargs')]
+
+
+asyncio.run(main())
+```
+
+`validate()` checks the tree as it is now. It cannot see:
+
+- outputs that the nodes have not produced yet;
+- nodes that hooks connect later;
+- `Node.AUTO` forwarding that only resolves at run time.
+
+Those still fail the run when they happen. Grafo has no dry-run mode: to test a flow, run it with fake coroutines.
+
+## The Clock and the Codec
+
+### The clock
+
+`TreeExecutor(clock=...)` takes a function with no arguments that returns an aware `datetime`. The default is `datetime.now(timezone.utc)`. Grafo stores every time in UTC; to show times in another zone, convert them yourself. `restore()` takes the same `clock=`.
+
+A clock that returns a naive `datetime` raises `ValueError`, and one that returns something else raises `TypeError`, when the executor reads it. Use a fixed clock to make times stable in tests:
+
+```python
+import asyncio
+from datetime import datetime, timezone
+
+import grafo
+from grafo import Node, TreeExecutor
+
+FIXED = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+
+@grafo.task("clock_demo_task")
+async def clock_demo_task() -> str:
+    return "ok"
+
+
+async def main() -> None:
+    ex = TreeExecutor(roots=[Node(clock_demo_task, uuid="task")], clock=lambda: FIXED)
+    await ex.run()
+    print(ex.events[0].at.isoformat())  # -> 2026-12-16T12:00:00+00:00
+
+    naive = TreeExecutor(
+        roots=[Node(clock_demo_task, uuid="task")],
+        clock=lambda: datetime(2026, 12, 16, 12, 0),
+    )
+    try:
+        await naive.run()
+    except ValueError as error:
+        print(type(error).__name__)  # -> ValueError
+
+
+asyncio.run(main())
+```
+
+### The codec
+
+Grafo saves JSON values as they are: `None`, `bool`, `int`, `str`, finite `float`, lists, tuples (saved as lists) and dicts with `str` keys. Any other value needs a **codec**: an object with `encode(value)`, which returns JSON data, and `decode(data)`, which returns the value. `grafo.Codec` is the protocol it follows. Pass the codec to `snapshot(codec)`, `validate(codec)` and `restore(state, codec=...)`. Grafo saves the encoded value as `{"$codec": ...}`.
+
+```python
+import asyncio
+import json
+from decimal import Decimal
+
+import grafo
+from grafo import Codec, Node, RunState, TreeExecutor
+
+
+class DecimalCodec:
+    def encode(self, value: object) -> object:
+        if isinstance(value, Decimal):
+            return str(value)
+        raise TypeError(f"cannot encode {type(value).__name__}")
+
+    def decode(self, data: object) -> object:
+        return Decimal(data)
+
+
+@grafo.task("codec_demo_total")
+async def codec_demo_total(price: Decimal, quantity: int) -> Decimal:
+    return price * quantity
+
+
+async def main() -> None:
+    codec: Codec = DecimalCodec()
+    node = Node(
+        codec_demo_total,
+        kwargs={"price": Decimal("19.99"), "quantity": 3},
+        uuid="total",
+    )
+    ex = TreeExecutor(roots=[node])
+    ex.validate(codec)  # no problem with the codec
+    await ex.run()
+
+    data = ex.snapshot(codec).to_dict()
+    print(data["nodes"]["total"]["kwargs"])
+    # -> {'price': {'$codec': '19.99'}, 'quantity': 3}
+    print(data["nodes"]["total"]["output"])  # -> {'$codec': '59.97'}
+
+    state = RunState.from_dict(json.loads(json.dumps(data)))
+    restored = TreeExecutor.restore(state, codec=codec)
+    print(repr(restored.roots[0].output))  # -> Decimal('59.97')
+
+
+asyncio.run(main())
+```
+
+## Failures and Atomic Nodes
+
+### A failure does not raise
+
+`run()`, `yielding()` and `resume()` return normally when a node fails. Always check `ex.status` after they return, and read `ex.errors` for the errors (see [Error Handling](error-handling.md)).
+
+### One failure stops the whole tree
+
+When one node fails:
+
+- No new node starts, in **any** branch. Branches that do not depend on the failed node stop too.
+- Nodes that are already running finish. They are not cancelled, and their outputs are kept.
+- Several nodes can fail in one run.
+- There is no per-branch isolation and no `fail_fast` flag.
+- A failure wins over a pause that was requested earlier: the run ends `failed`.
+
+`resume()` after a failure runs every failed node again, then goes on with the rest of the tree.
+
+```python
+import asyncio
+
+import grafo
+from grafo import Node, RunStatus, TreeExecutor
+
+ATTEMPTS = {"count": 0}
+
+
+@grafo.task("failure_demo_flaky")
+async def failure_demo_flaky() -> str:
+    ATTEMPTS["count"] += 1
+    await asyncio.sleep(0.01)
+    if ATTEMPTS["count"] == 1:
+        raise ConnectionError("service down")
+    return "ok"
+
+
+@grafo.task("failure_demo_slow")
+async def failure_demo_slow() -> str:
+    await asyncio.sleep(0.05)
+    return "slow"
+
+
+@grafo.task("failure_demo_after_slow")
+async def failure_demo_after_slow() -> str:
+    return "after slow"
+
+
+async def main() -> None:
+    flaky = Node(failure_demo_flaky, uuid="flaky")
+    slow = Node(failure_demo_slow, uuid="slow")
+    after_slow = Node(failure_demo_after_slow, uuid="after_slow")
+    await slow.connect(after_slow)
+    ex = TreeExecutor(roots=[flaky, slow])
+
+    await ex.run()  # does not raise
+    if ex.status is RunStatus.FAILED:
+        print([repr(error) for error in ex.errors])
+        # -> ["ConnectionError('service down')"]
+    print(slow.status.value, after_slow.status.value)  # -> done pending
+
+    await ex.resume()
+    print(ex.status.value)  # -> completed
+    attempts = [event.type for event in ex.events if event.node == "flaky"]
+    print(attempts)
+    # -> ['node_started', 'node_failed', 'node_started', 'node_finished']
+
+
+asyncio.run(main())
+```
+
+### Errors outside node code also stop the tree
+
+These stop the tree and fail the run in the same way as an error inside a node:
+
+- an error in an `on_before_run`, `on_after_run` or `on_before_forward` hook;
+- a forwarding error (`ForwardingOverrideError`, `ForwardingParameterError`);
+- a type check that fails (`MismatchChunkType`);
+- an `on_checkpoint` function that raises;
+- a clock that fails during the run.
+
+### A node cannot catch its own timeout
+
+Each node has a `timeout` (60 seconds by default). The timeout wraps the coroutine from the outside and cancels it. A `try`/`except` inside the node never sees the timeout, so the node fails and the tree stops:
+
+```python
+import asyncio
+
+import grafo
+from grafo import Node, TreeExecutor
+
+
+@grafo.task("timeout_demo_too_late")
+async def timeout_demo_too_late() -> str:
+    try:
+        await asyncio.sleep(1)
+        return "done"
+    except Exception:  # never runs: the timeout cancels the node from outside
+        return "fallback"
+
+
+async def main() -> None:
+    node = Node(timeout_demo_too_late, uuid="too_late", timeout=0.05)
+    ex = TreeExecutor(roots=[node])
+    await ex.run()
+    print(ex.status.value)  # -> failed
+    print(type(ex.errors[0]).__name__)  # -> TimeoutError
+
+
+asyncio.run(main())
+```
+
+A node that must survive a slow call passes `timeout=None` and applies its own timeout inside. Grafo then logs a warning that no timeout is applied; that is expected. Use `asyncio.wait_for(...)` inside the coroutine and catch `asyncio.TimeoutError`. This works on every supported Python version (3.10 and later). On Python 3.11 and later you can also use `async with asyncio.timeout(...)`. Do not catch the built-in `TimeoutError` on Python 3.10: there, `asyncio.TimeoutError` is a different class, so `except TimeoutError` misses it.
+
+```python
+import asyncio
+
+import grafo
+from grafo import Node, TreeExecutor
+
+
+async def slow_price_service(sku: str) -> float:
+    await asyncio.sleep(1)
+    return 9.99
+
+
+@grafo.task("timeout_demo_price")
+async def timeout_demo_price(sku: str) -> float:
+    try:
+        return await asyncio.wait_for(slow_price_service(sku), timeout=0.05)
+    except asyncio.TimeoutError:
+        return 0.0  # an expected problem: use a fallback value
+
+
+async def main() -> None:
+    node = Node(timeout_demo_price, kwargs={"sku": "A-1"}, uuid="price", timeout=None)
+    ex = TreeExecutor(roots=[node])
+    await ex.run()
+    print(ex.status.value, node.output)  # -> completed 0.0
+
+
+asyncio.run(main())
+```
+
+### Design atomic nodes
+
+Any node can run more than once: after a failure, after a crash, or after it raised `Pause`. Write each node so that this is safe:
+
+1. **One unit of work per node.** An **atomic node** does one unit of work that either completes fully or can safely run again. A node that can safely run again is **idempotent**: running it twice has the same effect as running it once. For example, write a row by its key (an upsert) instead of appending a new row.
+2. **Handle expected errors inside the node.** Retry, or return a fallback value, so an expected problem does not stop the tree. Let only unexpected errors escape.
+3. **Expect a failed or interrupted node to run again on resume, from its start.** Use the event log to see each attempt and its error.
+
+```python
+import asyncio
+
+import grafo
+from grafo import Node, TreeExecutor
+
+ROWS: dict[str, dict] = {}  # stands for a database table
+CALLS = {"count": 0}
+
+
+@grafo.task("atomic_demo_save")
+async def atomic_demo_save(order_id: str, total: int) -> str:
+    ROWS[order_id] = {"total": total}  # an upsert: safe to run twice
+    CALLS["count"] += 1
+    if CALLS["count"] == 1:
+        raise RuntimeError("lost the connection after the write")
+    return order_id
+
+
+async def main() -> None:
+    node = Node(atomic_demo_save, kwargs={"order_id": "A-1", "total": 40}, uuid="save")
+    ex = TreeExecutor(roots=[node])
+    await ex.run()
+    print(ex.status.value)  # -> failed
+    await ex.resume()
+    print(ex.status.value, len(ROWS))  # -> completed 1
+
+    failed = [event.data for event in ex.events if event.type == "node_failed"]
+    print(failed)
+    # -> [{'type': 'RuntimeError', 'message': 'lost the connection after the write'}]
+
+
+asyncio.run(main())
+```
+
+## A Full Example
+
+This sample puts the pieces together. A first process runs the tree and saves each checkpoint as JSON. A node pauses the run to wait for approval. A second process restores the run from the saved JSON into a new executor, resumes it, and reads the result.
+
+```python
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+
+import grafo
+from grafo import Node, Pause, RunState, RunStatus, TreeExecutor
+
+STORE: dict[str, str] = {}  # stands for a file or a database
+APPROVALS: set[str] = set()  # stands for an approval system
+
+
+class TickClock:
+    """A test clock: each reading is one second after the last."""
+
+    def __init__(self) -> None:
+        self.now = datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        self.now += timedelta(seconds=1)
+        return self.now
+
+
+@grafo.task("full_demo_quote")
+async def full_demo_quote(order_id: str) -> int:
+    return 120
+
+
+@grafo.task("full_demo_approve")
+async def full_demo_approve(order_id: str, total: int) -> int:
+    if order_id not in APPROVALS:
+        raise Pause()  # wait for a person; runs again on resume
+    return total
+
+
+@grafo.task("full_demo_invoice")
+async def full_demo_invoice(order_id: str, total: int) -> str:
+    return f"invoice {order_id}: {total}"
+
+
+async def save(state: RunState) -> None:
+    STORE[state.run_id] = json.dumps(state.to_dict())
+
+
+async def build_tree(order_id: str) -> Node:
+    quote = Node(full_demo_quote, kwargs={"order_id": order_id}, uuid="quote")
+    approve = Node(full_demo_approve, kwargs={"order_id": order_id}, uuid="approve")
+    invoice = Node(full_demo_invoice, kwargs={"order_id": order_id}, uuid="invoice")
+    await quote.connect(approve, forward="total")
+    await approve.connect(invoice, forward="total")
+    return quote
+
+
+async def first_process() -> None:
+    root = await build_tree("A-1")
+    ex = TreeExecutor(
+        uuid="order-A-1", roots=[root], clock=TickClock(), on_checkpoint=save
+    )
+    await ex.run()
+    print(ex.status.value)  # -> paused
+
+
+async def second_process() -> None:
+    APPROVALS.add("A-1")  # a person approved the order
+    state = RunState.from_dict(json.loads(STORE["order-A-1"]))
+    ex = TreeExecutor.restore(state, clock=TickClock(), on_checkpoint=save)
+    results = await ex.resume()
+
+    if ex.status is not RunStatus.COMPLETED:
+        print("run did not complete:", ex.status.value, ex.errors)
+        return
+    print(results[-1].output)  # -> invoice A-1: 120
+
+    summary = RunState.from_dict(json.loads(STORE["order-A-1"])).summary()
+    print(summary["nodes"]["approve"]["runs"])  # -> 2
+    print(len(summary["pauses"]), summary["pauses"][0]["by"])  # -> 1 approve
+    print(summary["counts"]["done"])  # -> 3
+
+
+async def main() -> None:
+    await first_process()
+    await second_process()
+
+
+asyncio.run(main())
+```
+
+## See Also
+
+- [TreeExecutor reference](../api-reference/executor.md): [pause](../api-reference/executor.md#pause), [status](../api-reference/executor.md#status) and [events](../api-reference/executor.md#events)
+- [Error Handling](error-handling.md)
