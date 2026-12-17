@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 
 from grafo.components import Node
-from grafo.errors import UnserializableValueError
+from grafo.errors import Pause, UnserializableValueError
 
 NODE_KEY = "$node"
 CODEC_KEY = "$codec"
@@ -82,7 +82,7 @@ def _encode(
     if _is_lambda(value):
         try:
             result = value()
-        except Exception as exc:
+        except (Exception, Pause) as exc:  # ? REASON: Pause is a BaseException
             raise UnserializableValueError(
                 f"Cannot encode value at {path}: the lambda raised "
                 f"{type(exc).__qualname__}: {exc}",

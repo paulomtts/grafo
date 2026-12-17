@@ -250,7 +250,7 @@ async def test_f7_cancelling_the_awaiting_task_cancels_the_run(mode):
 
 @pytest.mark.asyncio
 async def test_f7_cancelling_resume_cancels_the_run():
-    a, b = await _slow_chain()
+    a, _ = await _slow_chain()
     executor = TreeExecutor(roots=[a])
     await _cancel_soon(executor.run())
     assert executor.status is RunStatus.CANCELLED
@@ -278,3 +278,63 @@ async def test_f7_stop_tree_on_a_restored_running_save_logs_cancelled():
 
     assert restored.status is RunStatus.CANCELLED
     assert restored.events[-1].type == "cancelled"
+
+
+# --- F15: Pause is a BaseException, so `except Exception` does not catch it ---
+
+
+async def _guarded_pause() -> None:
+    try:
+        raise Pause()
+    except Exception:  # noqa: BLE001, S110 - the point of the test
+        pass
+
+
+async def _guarded_pause_gen():
+    yield 1
+    try:
+        raise Pause()
+    except Exception:  # noqa: BLE001, S110 - the point of the test
+        pass
+    yield 2
+
+
+async def _guarded_pause_hook() -> None:
+    try:
+        raise Pause()
+    except Exception:  # noqa: BLE001, S110 - the point of the test
+        pass
+
+
+async def _plain() -> str:
+    return "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Node(_guarded_pause, uuid="p", timeout=5),
+        lambda: Node(_guarded_pause_gen, uuid="p", timeout=5),
+        lambda: Node(
+            _plain, uuid="p", timeout=5, on_after_run=(_guarded_pause_hook, None)
+        ),
+        lambda: Node(_guarded_pause, uuid="p", timeout=None),
+    ],
+    ids=["coroutine", "yielding", "hook", "no-timeout"],
+)
+async def test_f15_pause_inside_except_exception_still_pauses(build):
+    node = build()
+    child = Node(_plain, uuid="child", timeout=5)
+    await node.connect(child)
+    executor = TreeExecutor(roots=[node])
+
+    await executor.run()
+
+    assert executor.status is RunStatus.PAUSED
+    assert executor.errors == []
+    assert child.runs == 0
+    assert node.status.value == "ready"
+    assert [e.data for e in executor.events if e.type == "pause_requested"] == [
+        {"by": "p"}
+    ]

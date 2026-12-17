@@ -170,6 +170,7 @@ A node can pause the run itself with `raise grafo.Pause()`, from its coroutine o
 - The node is **not done**. It has no output, its children are not queued, and it goes back to `ready`.
 - On resume, the node runs again **from its start**. Anything it did before it raised `Pause` happens again.
 - The `pause_requested` event has `data == {"by": <node uuid>}`. For `ex.pause()` it is `{"by": "host"}`.
+- `Pause` is a `BaseException`, like `asyncio.CancelledError`, not an `Exception`. An `except Exception:` block in your node does not catch it, so the pause still reaches grafo.
 
 ```python
 import asyncio

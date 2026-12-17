@@ -124,10 +124,13 @@ class UnsupportedSchemaError(ValueError):
         self.schema = schema
 
 
-class Pause(Exception):
+class Pause(BaseException):
     """
     Control flow, not an error. Raise it inside a node, from its coroutine or
     one of its hooks, to pause the run: `raise grafo.Pause()`.
+
+    It subclasses `BaseException` (like `asyncio.CancelledError`), not
+    `Exception`, so an `except Exception:` block in the node does not catch it.
 
     The executor treats it as a pause request from that node, as if
     `TreeExecutor.pause()` had been called, but `pause_requested` has

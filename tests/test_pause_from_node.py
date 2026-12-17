@@ -150,8 +150,11 @@ def recording_hook(calls: list[str], name: str) -> Callable[..., Any]:
 
 
 def test_pause_is_exported_exception():
-    assert issubclass(grafo.Pause, Exception)
-    assert grafo.Pause.__bases__ == (Exception,)
+    # a BaseException, like asyncio.CancelledError, so `except Exception` in
+    # a node does not swallow it
+    assert issubclass(grafo.Pause, BaseException)
+    assert not issubclass(grafo.Pause, Exception)
+    assert grafo.Pause.__bases__ == (BaseException,)
     assert grafo.Pause is grafo.errors.Pause
     assert "Pause" in grafo.__all__
     assert grafo.__all__ == sorted(grafo.__all__)

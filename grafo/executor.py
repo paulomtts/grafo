@@ -1121,7 +1121,7 @@ class TreeExecutor(Generic[N]):
         async with self._checkpoint_lock:
             try:
                 await self._on_checkpoint(self.snapshot())
-            except Exception as e:  # noqa: BLE001 - a failing save stops the tree like a node error
+            except (Exception, Pause) as e:  # noqa: BLE001 - a failing save stops the tree like a node error; Pause is a BaseException
                 self._errors.append(e)
                 logger.error(f"Checkpoint failed: {e}", exc_info=True)
                 self._stop.set()
