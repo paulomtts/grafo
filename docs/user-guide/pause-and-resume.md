@@ -195,7 +195,7 @@ async def main() -> None:
 
     results = await ex.resume()
     print(ex.status.value)  # -> completed
-    print([node.uuid for node in results])  # -> ['second']
+    print([node.uuid for node in results])  # -> ['first', 'second']
 
 
 asyncio.run(main())
@@ -299,7 +299,7 @@ If a node should **finish first** and then pause the run, do not raise `Pause` i
 
 More rules:
 
-- `run()` returns only the results made before the pause.
+- `run()` returns the results made before the pause. `resume()` returns them again, followed by the new ones.
 - A pause is not an error: `ex.errors` stays empty.
 - A yielding node that raises `Pause` ends its stream there. The chunks it already yielded stay in the results.
 
@@ -347,7 +347,7 @@ asyncio.run(main())
 
 ## Resume a Run
 
-`await ex.resume()` continues a `paused` or `failed` run on the same executor. It returns only the results made during that call.
+`await ex.resume()` continues a `paused` or `failed` run on the same executor. It returns the results of the whole run: the results from before the pause or failure, then the results made during that call. See [Results of the whole run](#results-of-the-whole-run).
 
 `resume()` works out which nodes to run from the tree and the event log:
 

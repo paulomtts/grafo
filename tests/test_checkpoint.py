@@ -629,9 +629,10 @@ async def test_failing_terminal_call_turns_completed_into_failed():
     failed_seq = executor.events[-1].seq
 
     failing["on"] = False
+    before = executor.results
     out = await resume(executor)
 
-    assert out == []
+    assert out == before  # nothing ran again; the run's earlier results stay
     assert executor.status is RunStatus.COMPLETED
     assert [e.type for e in executor.events if e.seq > failed_seq] == [
         "resumed",
@@ -754,7 +755,7 @@ async def test_resume_after_failing_hook_runs_the_unqueued_child():
 
     out = await resume(executor)
 
-    assert out == [b]
+    assert out == [a, b]
     assert executor.status is RunStatus.COMPLETED
     assert [a.runs, b.runs] == [1, 1]
     assert [last(s) for s in recorder.states[-2:]] == [

@@ -346,9 +346,10 @@ async def test_resume_failed_run_after_fixing_coroutine():
 
     assert executor.status is RunStatus.COMPLETED
     assert [r.runs, ok.runs, bad.runs, after.runs] == [1, 1, 2, 1]
-    assert len(out) == 2
-    assert out[0] is bad
-    assert out[1] is after
+    assert out[: len(first_copy)] == first_copy  # the whole run
+    assert len(out) == len(first_copy) + 2
+    assert out[-2] is bad
+    assert out[-1] is after
     assert len(executor.errors) == 1
     assert isinstance(executor.errors[0], ValueError)
     assert first == first_copy
@@ -425,14 +426,17 @@ async def test_resume_runs_children_dropped_by_the_stop():
 @pytest.mark.asyncio
 async def test_resume_wide_fan_out_runs_every_dropped_node():
     executor, _, bad, _, lates = await stopped_tree(20)
+    before = executor.results
 
     bad.coroutine = registered_task("fixed")
     out = await resume(executor)
 
     assert executor.status is RunStatus.COMPLETED
     assert all(late.runs == 1 for late in lates)
-    assert len(out) == 21
-    assert {node.uuid for node in out} == {"bad"} | {late.uuid for late in lates}
+    assert out[: len(before)] == before  # the whole run
+    new = out[len(before) :]
+    assert len(new) == 21
+    assert {node.uuid for node in new} == {"bad"} | {late.uuid for late in lates}
     assert_gapless(executor)
 
 
@@ -461,10 +465,10 @@ async def test_resuming_twice_keeps_one_gapless_log():
     assert executor.status is RunStatus.FAILED
     second = await resume(executor)
     assert executor.status is RunStatus.FAILED
-    assert second == [b]
+    assert second == [r, b]
     third = await resume(executor)
     assert executor.status is RunStatus.COMPLETED
-    assert third == [c]
+    assert third == [r, b, c]
 
     assert_gapless(executor)
     assert [e.type for e in executor.events] == [
@@ -657,7 +661,7 @@ async def test_resume_after_clock_failure_with_no_failed_node():
 
     out = await resume(executor)
 
-    assert out == []
+    assert out == [r]  # nothing ran again; the result from before the failure
     assert executor.status is RunStatus.COMPLETED
     assert types_after(executor, failed_seq) == ["resumed", "completed"]
     assert len(executor.errors) == 1

@@ -201,3 +201,53 @@ async def test_yielding_still_ends_when_the_run_pauses():
 
     assert await drain(executor) == [a]
     assert executor.status is RunStatus.PAUSED
+
+
+# --- resume() -------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_resume_after_pause_returns_the_whole_run():
+    state = {"stop": True}
+    a = Node(returns("a"), uuid="a", timeout=5)
+    p = Node(pauses_once("p", state), uuid="p", timeout=5)
+    await chain(a, p)
+    executor = TreeExecutor(roots=[a])
+    assert await executor.run() == [a]
+
+    state["stop"] = False
+    result = await executor.resume()
+
+    assert result == [a, p]
+    assert result is not executor._output
+    assert executor.results == [a, p]
+
+
+@pytest.mark.asyncio
+async def test_resume_after_failure_returns_the_whole_run():
+    state = {"stop": True}
+    a = Node(returns("a"), uuid="a", timeout=5)
+    f = Node(fails_once("f", state), uuid="f", timeout=5)
+    await chain(a, f)
+    executor = TreeExecutor(roots=[a])
+    assert await executor.run() == [a]
+
+    state["stop"] = False
+    assert await executor.resume() == [a, f]
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_the_chunks_of_a_failed_yielding_run():
+    state = {"stop": True}
+    y = Node(yields_then("y", state, RuntimeError), uuid="y", timeout=5)
+    executor = TreeExecutor(roots=[y])
+    await executor.run()
+
+    state["stop"] = False
+    result = await executor.resume()
+
+    assert shape(result) == [
+        ("chunk", "y", "y-0"),
+        ("chunk", "y", "y-0"),
+        ("chunk", "y", "y-1"),
+    ]

@@ -432,9 +432,11 @@ async def test_run_pause_resume_completes_each_node_once():
         if e.seq > paused_seq and e.type == "node_started"
     }
     assert "c" in ran_in_resume  # a paused before it could queue c
-    assert len(out) == len(ran_in_resume)
-    assert {item.uuid for item in out} == ran_in_resume
-    assert not first_ids & {id(item) for item in out}
+    assert out[: len(first)] == first  # resume() returns the whole run
+    new = out[len(first) :]
+    assert len(new) == len(ran_in_resume)
+    assert {item.uuid for item in new} == ran_in_resume
+    assert not first_ids & {id(item) for item in new}
     assert executor.errors == []
     assert_gapless(executor)
     after = types_after(executor, paused_seq)
@@ -534,7 +536,7 @@ async def test_pause_with_nothing_left_completes_on_resume():
 
     out = await resume(executor)
 
-    assert out == []
+    assert out == [a]  # nothing ran again; the result from before the pause
     assert types_after(executor, paused_seq) == ["resumed", "completed"]
     assert executor.status is RunStatus.COMPLETED
     assert a.runs == 1
@@ -652,12 +654,12 @@ async def test_pause_again_during_resumed_run():
 
     second = await resume(executor)
     assert executor.status is RunStatus.PAUSED
-    assert [item.uuid for item in second] == ["b"]
+    assert [item.uuid for item in second] == ["a", "b"]
     assert c.runs == 0
 
     third = await resume(executor)
     assert executor.status is RunStatus.COMPLETED
-    assert [item.uuid for item in third] == ["c"]
+    assert [item.uuid for item in third] == ["a", "b", "c"]
 
     assert [a.runs, b.runs, c.runs] == [1, 1, 1]
     assert seen_a == [(None, RunStatus.PAUSING)]

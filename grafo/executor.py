@@ -1464,8 +1464,8 @@ class TreeExecutor(Generic[N]):
         """
         Runs a FAILED or PAUSED run again from where it stopped, on this
         executor or on one built by `restore()`, and returns a new list with
-        the results produced during this call only (`[]` when no node is
-        ready). After a crash, an executor that `restore()` built from a
+        every result of the whole run: the results from before the pause or
+        failure, then the results of this call. After a crash, an executor that `restore()` built from a
         state saved while the run was `running` (for example by
         `on_checkpoint`) can be resumed once too.
 
@@ -1521,7 +1521,6 @@ class TreeExecutor(Generic[N]):
         # resume() may run in a new one (a new asyncio.run()).
         self._checkpoint_lock = asyncio.Lock()
         self._errors_at_resume = len(self._errors)
-        self._output = []
 
         self._status = RunStatus.RUNNING
         self.__append(resumed_at, "resumed")
