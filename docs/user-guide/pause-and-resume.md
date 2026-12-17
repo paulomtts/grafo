@@ -195,7 +195,7 @@ async def main() -> None:
 
     results = await ex.resume()
     print(ex.status.value)  # -> completed
-    print([node.uuid for node in results])  # -> ['second']
+    print([node.uuid for node in results])  # -> ['first', 'second']
 
 
 asyncio.run(main())
@@ -299,7 +299,7 @@ If a node should **finish first** and then pause the run, do not raise `Pause` i
 
 More rules:
 
-- `run()` returns only the results made before the pause.
+- `run()` returns the results made before the pause. `resume()` returns them again, followed by the new ones.
 - A pause is not an error: `ex.errors` stays empty.
 - A yielding node that raises `Pause` ends its stream there. The chunks it already yielded stay in the results.
 
@@ -347,7 +347,7 @@ asyncio.run(main())
 
 ## Resume a Run
 
-`await ex.resume()` continues a `paused` or `failed` run on the same executor. It returns only the results made during that call.
+`await ex.resume()` continues a `paused` or `failed` run on the same executor. It returns the results of the whole run: the results from before the pause or failure, then the results made during that call. See [Results of the whole run](#results-of-the-whole-run).
 
 `resume()` works out which nodes to run from the tree and the event log:
 
@@ -563,7 +563,7 @@ asyncio.run(main())
 
 ### Recover from a crash
 
-If the process dies while the run is `running`, nothing calls `pause()`. To recover, restore the last state you saved during the run. Such a **crash save** has status `running`. `resume()` accepts it **once**: the nodes that were running when it was saved run again from their start, and the nodes that had finished do not.
+If the process dies while the run is `running`, nothing calls `pause()`. To recover, restore the last state you saved during the run. Such a **crash save** has status `running`. `resume()` accepts it **once**: the nodes that were running when it was saved run again from their start, and the nodes that had finished do not. The results it returns include the restored ones (here `extract`), see [Results of the whole run](#results-of-the-whole-run).
 
 ```python
 import asyncio
@@ -594,12 +594,79 @@ async def main() -> None:
 
     ex = TreeExecutor.restore(crash_save)
     results = await ex.resume()
-    print([node.uuid for node in results])  # -> ['load']
+    print([node.uuid for node in results])  # -> ['extract', 'load']
     print(ex.status.value)  # -> completed
 
 
 asyncio.run(main())
 ```
+
+## Results of the Whole Run
+
+The executor keeps **one list of results for the whole run** and never empties it. A normal node adds itself to the list each time it finishes. A yielding node adds one `Chunk` for each item it yields, also when it later fails or raises `Pause`. A node that fails or raises `Pause` adds nothing more.
+
+- `run()` and `resume()` return a copy of the whole list. `resume()` returns the results from before the pause or failure, then the new ones.
+- `yielding()` yields from the same list and does not take items out. A new `yielding()` call starts from the first result.
+- `ex.results` returns a copy of the whole list at any time. Changing the copy does not change the executor's list. The `Node` and `Chunk` objects in it are not copied.
+- After `TreeExecutor.restore()`, the list is rebuilt from the saved event log, so `ex.results` and the next `resume()` include the results from before the save.
+
+Because the list is never emptied, a long cycle or many resumes make it grow without limit. Each `ex.results`, `run()` and `resume()` call copies the whole list, so its cost grows with the list.
+
+```python
+import asyncio
+
+import grafo
+from grafo import Node, Pause, TreeExecutor
+
+APPROVED = {"ok": False}
+
+
+@grafo.task("whole_run_step")
+async def whole_run_step(name: str) -> str:
+    return name
+
+
+@grafo.task("whole_run_gate")
+async def whole_run_gate() -> str:
+    if not APPROVED["ok"]:
+        raise Pause()
+    return "gate"
+
+
+async def main() -> None:
+    first = Node(whole_run_step, kwargs={"name": "first"}, uuid="first")
+    gate = Node(whole_run_gate, uuid="gate")
+    await first.connect(gate)
+    ex = TreeExecutor(roots=[first])
+
+    results = await ex.run()
+    print([node.uuid for node in results])  # -> ['first']
+
+    restored = TreeExecutor.restore(ex.snapshot())
+    print([node.uuid for node in restored.results])  # -> ['first']
+
+    APPROVED["ok"] = True
+    results = await restored.resume()
+    print([node.uuid for node in results])  # -> ['first', 'gate']
+    print([node.uuid for node in restored.results])  # -> ['first', 'gate']
+
+
+asyncio.run(main())
+```
+
+### What `restore()` can rebuild
+
+A saved run keeps only the **last** run of each node: its last output, and for a yielding node, the items of its last run. `restore()` walks the event log in order and adds:
+
+- for a normal node, the restored `Node` at each `node_finished` event;
+- for a yielding node, one `Chunk` per item of its last run, at the event that ended that run (`node_finished`, `node_failed`, or the `pause_requested` event of its `Pause`).
+
+So the rebuilt list matches the live list, except here:
+
+- A normal node that ran more than once (for example in a cycle) appears once per `node_finished` event, as the same `Node` showing its latest output. A live list does the same: it holds the same `Node` object once per run.
+- A yielding node that ran more than once: only the chunks of its last run come back. The chunks of its earlier runs (for example a run that failed after some items) are lost.
+- A node that finished and then left the tree (for example a hook disconnected it, so no root reaches it) is not saved by `snapshot()`. Its results are missing from the rebuilt list, although its `node_finished` events stay in the log.
+- The chunks of a yielding node go in one block at the event that ended its run, so their order next to other nodes' results made at the same time can differ from the live list. When no event ended that run (a crash save, or a `Pause` raised while the run was already pausing), they go at the end of the list.
 
 ## Save Automatically with `on_checkpoint`
 

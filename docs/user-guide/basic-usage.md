@@ -90,7 +90,7 @@ level = node.metadata.level  # Tree depth (0 for roots)
 ```
 
 !!! info "TreeExecutor Return Value"
-    The `TreeExecutor.run()` method returns a list of `Node` objects in the order they executed. This allows you to inspect all nodes after execution, including their outputs and metadata. For example:
+    The `TreeExecutor.run()` method returns a new list with every result of the run: the `Node` of each node that finished, in the order they finished, and one `Chunk` per item a yielding node yielded. `executor.results` returns the same list at any time. This allows you to inspect all nodes after execution, including their outputs and metadata. For example:
 
     ```python
     results = await executor.run()

@@ -585,6 +585,70 @@ def _ready_nodes(roots: list[Node], events: list[Event]) -> list[Node]:
     return ready
 
 
+def _rebuilt_results(nodes: dict[str, Node], events: list[Event]) -> list[Any]:
+    """
+    The run's list of results, worked out by `restore()` from the event log
+    and the restored nodes only. Pure: reads them and changes nothing.
+
+    Walks the events in order. A normal node adds itself at each of its
+    `node_finished` events, as a live run does. The saved state keeps only
+    the chunks of a yielding node's last run, so a yielding node adds them
+    (one `Chunk` per item of `_aggregated_output`) once, at the event that
+    ended that run: its `node_finished` or `node_failed` event, or the
+    `pause_requested` event its `Pause` logged. When no event ended that run
+    (a crash save, or a `Pause` raised while the run was already pausing),
+    they go at the end of the list. The chunks of its earlier runs are lost.
+    """
+    yielding = {
+        uuid
+        for uuid, node in nodes.items()
+        if inspect.isasyncgenfunction(node.coroutine)
+    }
+    last_start: dict[str, int] = {}
+    for event in events:
+        if event.type == "node_started" and event.node in yielding:
+            last_start[event.node] = event.seq
+    # ? REASON: the seq of the event that ended each yielding node's last
+    # run. A node_finished or node_failed wins over a pause_requested, so a
+    # host pause is never taken for a node named "host".
+    ended: dict[str, int] = {}
+    paused: dict[str, int] = {}
+    for event in events:
+        if event.type in ("node_finished", "node_failed"):
+            uuid = event.node
+            target = ended
+        elif event.type == "pause_requested" and event.data is not None:
+            uuid = event.data.get("by")
+            target = paused
+        else:
+            continue
+        if uuid in last_start and event.seq > last_start[uuid]:
+            target.setdefault(uuid, event.seq)
+    place = {**paused, **ended}
+    at_seq = {seq: uuid for uuid, seq in place.items()}
+
+    def chunks(uuid: str) -> list[Any]:
+        return [
+            item if isinstance(item, Chunk) else Chunk(uuid, item)
+            for item in nodes[uuid]._aggregated_output
+        ]
+
+    results: list[Any] = []
+    for event in events:
+        if event.seq in at_seq:
+            results.extend(chunks(at_seq[event.seq]))
+        elif (
+            event.type == "node_finished"
+            and event.node in nodes
+            and event.node not in yielding
+        ):
+            results.append(nodes[event.node])
+    for uuid in last_start:
+        if uuid not in place:
+            results.extend(chunks(uuid))
+    return results
+
+
 def _graph_nodes(roots: list[Node]) -> list[Node]:
     """Every node reached from `roots` through `children`, each once."""
     seen: dict[Node, None] = {}
@@ -668,6 +732,8 @@ class TreeExecutor(Generic[N]):
 
         self._workers: list[asyncio.Task[None]] = []
         self._busy = 0  # ? REASON: workers currently inside node.run(), never removable
+        # ? REASON: every result of the whole run. run(), resume() and
+        # yielding() add to it and never empty it; they hand out copies.
         self._output: list[Node[N] | Chunk[N]] = []
         self._errors: list[Exception] = []
         # ? REASON: (error, uuid of the node whose run raised it), so snapshot()
@@ -744,6 +810,18 @@ class TreeExecutor(Generic[N]):
             event if event.data is None else replace(event, data=dict(event.data))
             for event in self._events
         ]
+
+    @property
+    def results(self) -> list[Node[N] | Chunk[N]]:
+        """
+        Every result of the whole run, oldest first: the Node of each normal
+        node run that finished, and one `Chunk` per item a yielding node
+        yielded. `run()`, `resume()` and `yielding()` add to the same list and
+        never empty it. Read-only; each read returns a new list, so changing
+        it does not change the executor's list. The Node and Chunk objects
+        are not copied.
+        """
+        return list(self._output)
 
     def _now(self) -> datetime:
         """
@@ -959,7 +1037,21 @@ class TreeExecutor(Generic[N]):
         `RestoredError`. `on_checkpoint` becomes the new executor's hook; it
         is not stored in `state` and `restore()` never calls it. A state
         saved with status `running` (a crash save) can be resumed once with
-        `resume()`.
+        `resume()`. A state that ended (completed, failed or cancelled)
+        behaves like a live executor whose run ended: `run()` and
+        `yielding()` run no node and return the results unchanged, while
+        `resume()` still runs a failed one again.
+
+        `results` is rebuilt from the event log: the restored Node at each
+        `node_finished` event of a normal node, and one `Chunk` per saved
+        `aggregated_output` item of a yielding node. The saved state keeps
+        only the last run of each node, so a node that ran more than once
+        appears once per `node_finished` event as the same Node showing its
+        latest output, and only the last run's chunks of a yielding node are
+        rebuilt, at the event that ended that run (at the end of the list
+        when no event did, as after a crash). Earlier runs' chunks are lost.
+        A node that finished and then left the tree is not saved by
+        `snapshot()`, so its results are not rebuilt.
 
         Raises:
             TypeError: `on_checkpoint` is neither None nor callable.
@@ -1026,6 +1118,15 @@ class TreeExecutor(Generic[N]):
         executor._terminal_logged = any(
             event.type in _TERMINAL_EVENTS for event in executor._events
         )
+        executor._output = _rebuilt_results(nodes, executor._events)
+        if executor._status in (
+            RunStatus.COMPLETED,
+            RunStatus.FAILED,
+            RunStatus.CANCELLED,
+        ):
+            # ? REASON: as on a live executor whose run ended, a second run()
+            # or yielding() runs no node; resume() clears the flag.
+            executor._stop.set()
         return executor
 
     def __branch_depth_first_search(
@@ -1047,6 +1148,9 @@ class TreeExecutor(Generic[N]):
         """
         Sets the initial number of workers based on the number of root nodes.
         """
+        # ? REASON: the workers of an earlier call have all exited and used
+        # their sentinels; this new set of workers has none queued yet.
+        self._stop_sentinels = 0
         self._workers = [
             asyncio.create_task(self.__worker())
             for _ in range(max(len(self._workers), len(self._roots)))
@@ -1403,8 +1507,11 @@ class TreeExecutor(Generic[N]):
             )
 
     async def run(self) -> list[Node[N] | Chunk[N]]:
-        """C = TypeVar("C")
-        Runs the tree with the specified number of workers.
+        """
+        Runs the tree with the specified number of workers and returns a new
+        list with every result of the whole run (the same as `results`): the
+        Node of each normal node run that finished and one `Chunk` per item
+        a yielding node yielded, oldest first.
 
         Raises:
             RunStatusError: the status is PAUSED, PAUSING or RUNNING (for
@@ -1446,14 +1553,15 @@ class TreeExecutor(Generic[N]):
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90m{self._uuid} complete in {end_time - start_time:.2f} seconds.\033[0m"
         )
-        return self._output
+        return list(self._output)
 
     async def resume(self) -> list[Node[N] | Chunk[N]]:
         """
         Runs a FAILED or PAUSED run again from where it stopped, on this
         executor or on one built by `restore()`, and returns a new list with
-        the results produced during this call only (`[]` when no node is
-        ready). After a crash, an executor that `restore()` built from a
+        every result of the whole run (the same as `results`): the results
+        from before the pause or failure, then the results of this call.
+        After a crash, an executor that `restore()` built from a
         state saved while the run was `running` (for example by
         `on_checkpoint`) can be resumed once too.
 
@@ -1509,7 +1617,6 @@ class TreeExecutor(Generic[N]):
         # resume() may run in a new one (a new asyncio.run()).
         self._checkpoint_lock = asyncio.Lock()
         self._errors_at_resume = len(self._errors)
-        self._output = []
 
         self._status = RunStatus.RUNNING
         self.__append(resumed_at, "resumed")
@@ -1528,7 +1635,7 @@ class TreeExecutor(Generic[N]):
         logger.info(f"Resuming {self._uuid} with {len(ready)} ready node(s)...")
 
         await self.__drive()
-        return self._output
+        return list(self._output)
 
     async def __drive(self) -> None:
         """
@@ -1554,6 +1661,11 @@ class TreeExecutor(Generic[N]):
     ) -> AsyncGenerator[Node[N] | Chunk[N], None]:
         """
         Runs the tree with the specified number of workers and yields results as they are set.
+
+        Reads the run's results list from its start and never takes items
+        out, so `results` still holds every item afterwards. A new
+        `yielding()` call yields the whole list so far, then new items. It
+        ends when the run stops, fails or pauses, after the remaining items.
 
         Raises:
             RunStatusError: the status is PAUSED, PAUSING or RUNNING; call
@@ -1590,11 +1702,15 @@ class TreeExecutor(Generic[N]):
         start_time = time.perf_counter()
 
         self._in_call = True
+        # ? REASON: walk the list with a local index and never take items out,
+        # so the list keeps every result of the run.
+        index = 0
         try:
-            while len(self._enqueued_nodes) > 0 or self._output:
-                while self._output:
-                    yield self._output.pop(0)
-                if self._stop.is_set() and not self._output:
+            while len(self._enqueued_nodes) > 0 or index < len(self._output):
+                while index < len(self._output):
+                    index += 1
+                    yield self._output[index - 1]
+                if self._stop.is_set() and index >= len(self._output):
                     break
                 await asyncio.sleep(latency)  # ? REASON: prevent busy-waiting
 
@@ -1603,8 +1719,9 @@ class TreeExecutor(Generic[N]):
             await asyncio.gather(*self._workers, return_exceptions=True)
 
             # ? REASON: Yield any remaining results safely
-            while self._output:
-                yield self._output.pop(0)
+            while index < len(self._output):
+                index += 1
+                yield self._output[index - 1]
             await self.__end_run()
         except asyncio.CancelledError:
             self.__cancelled()

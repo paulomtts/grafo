@@ -686,7 +686,7 @@ async def test_resume_validates_before_anything_changes():
     del b.kwargs["bad"]
     out = await asyncio.wait_for(executor.resume(), timeout=3.0)
 
-    assert out == [b]
+    assert out == [a, b]
     assert executor.status is RunStatus.COMPLETED
     assert len(attempts) == 2
 

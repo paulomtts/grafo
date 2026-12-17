@@ -384,8 +384,9 @@ async def test_resume_reruns_yielding_pausing_node():
 
     assert executor.status is RunStatus.COMPLETED
     assert executor.errors == []
+    # The whole run: the chunks of the paused first run, then the rerun's.
     chunks = [item for item in out if isinstance(item, Chunk)]
-    assert [item.output for item in chunks] == [1, 2]
+    assert [item.output for item in chunks] == [1, 2, 1, 2]
     assert out[-1] is stream.c
     assert stream.g.runs == 2
     assert stream.c.runs == 1
@@ -736,7 +737,7 @@ async def test_pause_from_on_after_run_mid_chain_reruns_node():
 
     assert executor.status is RunStatus.COMPLETED
     assert executor.errors == []
-    assert [item.uuid for item in out] == ["m", "leaf"]
+    assert [item.uuid for item in out] == ["r", "m", "leaf"]
     assert [r.runs, m.runs, leaf.runs] == [1, 2, 1]
     assert leaf.output == "leaf got m"
 

@@ -447,7 +447,8 @@ async def test_redirect_pattern_from_the_checkpoint_after_the_branch_ran(
 
     register_router()
     restored = TreeExecutor.restore(state)
-    assert await restored.resume() == []
+    before = restored.results
+    assert await restored.resume() == before  # nothing ran again
 
     assert_chosen_ran_once(restored, chosen, other, output)
 

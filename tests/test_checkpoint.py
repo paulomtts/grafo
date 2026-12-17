@@ -629,9 +629,10 @@ async def test_failing_terminal_call_turns_completed_into_failed():
     failed_seq = executor.events[-1].seq
 
     failing["on"] = False
+    before = executor.results
     out = await resume(executor)
 
-    assert out == []
+    assert out == before  # nothing ran again; the run's earlier results stay
     assert executor.status is RunStatus.COMPLETED
     assert [e.type for e in executor.events if e.seq > failed_seq] == [
         "resumed",
@@ -754,7 +755,7 @@ async def test_resume_after_failing_hook_runs_the_unqueued_child():
 
     out = await resume(executor)
 
-    assert out == [b]
+    assert out == [a, b]
     assert executor.status is RunStatus.COMPLETED
     assert [a.runs, b.runs] == [1, 1]
     assert [last(s) for s in recorder.states[-2:]] == [
@@ -817,7 +818,7 @@ async def test_crash_restore_from_last_call_and_resume():
     assert executor.status is RunStatus.COMPLETED
     assert new == {"b": 1, "c": 1}
     assert [a2.runs, b2.runs, c2.runs] == [1, 1, 1]
-    assert out == [b2, c2]
+    assert out == [a2, b2, c2]  # the whole run: a was restored, b and c ran
     assert [(e.type, e.node) for e in executor.events] == [
         ("run_started", None),
         ("node_started", "a"),
@@ -871,7 +872,7 @@ async def test_crash_save_with_a_running_node_reruns_it():
     assert executor.status is RunStatus.COMPLETED
     assert new == {"x": 1}
     assert [r2.runs, x2.runs, y2.runs] == [1, 2, 1]
-    assert out == [x2]
+    assert out == [r2, y2, x2]  # the whole run: r and y were restored, x ran
     assert_gapless(executor)
 
 
