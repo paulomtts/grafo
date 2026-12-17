@@ -50,6 +50,7 @@ N = TypeVar("N")
 
 _NODE_HOOK_SLOTS = ("on_connect", "on_disconnect", "on_before_run", "on_after_run")
 _TERMINAL_EVENTS = ("completed", "failed", "cancelled")
+_CONNECT_HOOK_SLOTS = ("on_connect.kwargs", "on_disconnect.kwargs")
 # ? REASON: restored statuses that run() or resume() continues.
 _CAN_GO_ON = (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSED, RunStatus.FAILED)
 
@@ -981,12 +982,14 @@ class TreeExecutor(Generic[N]):
         # again (not done, or on a cycle) cannot use a lambda that was saved
         # as a marker. A run that cannot go on (completed, cancelled,
         # pausing) is restored for inspection with its placeholders; run()
-        # on it refuses them.
+        # on it refuses them. on_connect and on_disconnect run whenever a hook
+        # connects or disconnects a node, so they count for every node.
         if RunStatus(state.status) in _CAN_GO_ON:
             scope = SaveScope(nodes.values())
-            _refuse_placeholders(
-                [node for node in nodes.values() if scope.pending(node)], "restore"
-            )
+            for node in nodes.values():
+                for slot, path, marker in _pending_in(node):
+                    if scope.pending(node) or slot in _CONNECT_HOOK_SLOTS:
+                        raise _pending_lambda_error(node.uuid, slot, path, marker)
         has_placeholders = any(
             next(_pending_in(node), None) is not None for node in nodes.values()
         )

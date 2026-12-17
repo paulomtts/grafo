@@ -402,3 +402,58 @@ async def test_run_on_a_restored_run_with_placeholders_is_refused_before_it_star
     with pytest.raises(PendingLambdaError, match="Cannot run node 'b', kwargs"):
         await restored.run()
     assert restored.events == executor.events
+
+
+# --- R6: on_connect / on_disconnect of any node ---
+
+
+@pytest.mark.asyncio
+async def test_a_marker_in_on_connect_kwargs_of_a_done_node_is_refused():
+    a = Node(a_task, uuid="a", timeout=5)
+    g = Node(gated, uuid="g", timeout=5)
+    a.on_connect = (record, {"value": lambda: (g.output, 0)})
+    await a.connect(g)
+    executor = TreeExecutor(roots=[a])
+    await executor.run()
+    assert executor.status is RunStatus.PAUSED
+    state = executor.snapshot()
+    assert state.nodes["a"].status is NodeStatus.DONE
+    hook = state.nodes["a"].on_connect
+    assert hook is not None and hook.kwargs == {"value": {"$lambda": {"reads": ["g"]}}}
+
+    with pytest.raises(PendingLambdaError) as info:
+        restore(state)
+
+    assert (info.value.node, info.value.slot) == ("a", "on_connect.kwargs")
+
+
+@pytest.mark.asyncio
+async def test_a_marker_in_on_disconnect_kwargs_of_a_done_node_is_refused():
+    a = Node(a_task, uuid="a", timeout=5)
+    g = Node(gated, uuid="g", timeout=5)
+    a.on_disconnect = (record, {"value": lambda: [g.output]})
+    await a.connect(g)
+    executor = TreeExecutor(roots=[a])
+    await executor.run()
+    state = executor.snapshot()
+
+    with pytest.raises(PendingLambdaError) as info:
+        restore(state)
+
+    assert (info.value.node, info.value.slot) == ("a", "on_disconnect.kwargs")
+
+
+@pytest.mark.asyncio
+async def test_a_marker_in_on_after_run_kwargs_of_a_done_node_is_still_allowed():
+    """on_after_run of a done node never runs again (no cycle)."""
+    a = Node(a_task, uuid="a", timeout=5)
+    g = Node(gated, uuid="g", timeout=5)
+    a.on_after_run = (record, {"value": lambda: [g.output]})
+    await a.connect(g)
+    executor = TreeExecutor(roots=[a])
+    await executor.run()
+
+    restored = restore(executor.snapshot())
+
+    hook = restored.roots[0].on_after_run
+    assert hook is not None and isinstance(hook[1]["value"], PendingLambda)
