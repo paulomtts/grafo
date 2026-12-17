@@ -610,6 +610,8 @@ The executor keeps **one list of results for the whole run** and never empties i
 - `ex.results` returns a copy of the whole list at any time. Changing the copy does not change the executor's list. The `Node` and `Chunk` objects in it are not copied.
 - After `TreeExecutor.restore()`, the list is rebuilt from the saved event log, so `ex.results` and the next `resume()` include the results from before the save.
 
+Because the list is never emptied, a long cycle or many resumes make it grow without limit. Each `ex.results`, `run()` and `resume()` call copies the whole list, so its cost grows with the list.
+
 ```python
 import asyncio
 
@@ -663,6 +665,7 @@ So the rebuilt list matches the live list, except here:
 
 - A normal node that ran more than once (for example in a cycle) appears once per `node_finished` event, as the same `Node` showing its latest output. A live list does the same: it holds the same `Node` object once per run.
 - A yielding node that ran more than once: only the chunks of its last run come back. The chunks of its earlier runs (for example a run that failed after some items) are lost.
+- A node that finished and then left the tree (for example a hook disconnected it, so no root reaches it) is not saved by `snapshot()`. Its results are missing from the rebuilt list, although its `node_finished` events stay in the log.
 - The chunks of a yielding node go in one block at the event that ended its run, so their order next to other nodes' results made at the same time can differ from the live list. When no event ended that run (a crash save, or a `Pause` raised while the run was already pausing), they go at the end of the list.
 
 ## Save Automatically with `on_checkpoint`

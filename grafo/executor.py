@@ -1050,6 +1050,8 @@ class TreeExecutor(Generic[N]):
         latest output, and only the last run's chunks of a yielding node are
         rebuilt, at the event that ended that run (at the end of the list
         when no event did, as after a crash). Earlier runs' chunks are lost.
+        A node that finished and then left the tree is not saved by
+        `snapshot()`, so its results are not rebuilt.
 
         Raises:
             TypeError: `on_checkpoint` is neither None nor callable.

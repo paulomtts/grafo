@@ -208,8 +208,9 @@ The executor keeps one list of results for the whole run and never empties it:
 - A normal node adds its `Node` each time it finishes. A node that fails or raises `Pause` adds nothing.
 - A yielding node adds one `Chunk` per item it yields, also when it later fails or raises `Pause`.
 - `run()`, `resume()` and `yielding()` add to the same list. `run()` and `resume()` return a copy of all of it, so `resume()` also returns the results from before the pause or failure.
+- The list is never emptied, so a long cycle or many resumes make it grow without limit. Each read, and each `run()` or `resume()` call, copies the whole list, so its cost grows with the list.
 - Each read returns a new list, so changing it does not change the executor's list. The `Node` and `Chunk` objects in it are not copied.
-- After `TreeExecutor.restore()`, the list is rebuilt from the saved event log. The saved state keeps only the last run of each node, so the chunks of a yielding node's earlier runs are lost. See [Results of the whole run](../user-guide/pause-and-resume.md#results-of-the-whole-run).
+- After `TreeExecutor.restore()`, the list is rebuilt from the saved event log. The saved state keeps only the last run of each node, so the chunks of a yielding node's earlier runs are lost, and a node that left the tree after it finished is not saved, so its results are lost. See [Results of the whole run](../user-guide/pause-and-resume.md#results-of-the-whole-run).
 
 **Example:**
 ```python
