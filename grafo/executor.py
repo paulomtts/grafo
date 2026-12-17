@@ -825,14 +825,17 @@ class TreeExecutor(Generic[N]):
 
         A lambda (any plain function) in kwargs, hook kwargs or
         `on_before_forward` kwargs is called once, and the nodes whose
-        `output` or `aggregated_output` it reads are recorded. If it read
-        exactly one node and returned that very output object, it is saved
-        as `{"$output_of": uuid}`. Else, if it read a node that is not done
-        (also when it then raised), it is saved as
-        `{"$lambda": {"reads": [...]}}`, which `restore()` refuses on a node
-        that will still run. Else its value is saved; an exception raises
-        UnserializableValueError. Reads of other attributes or of outside
-        state are not recorded: such a value is saved as it is now.
+        `output` or `aggregated_output` it reads are recorded. The output of
+        a node that is not done or is on a cycle is not final: reading it
+        gives a stand-in that raises on any use. If the lambda read one node
+        of the tree and returned that read untouched, it is saved as
+        `{"$output_of": uuid}`. Else, if it read an output that is not final
+        (or its node is on a cycle and it read any node), also when it then
+        raised, it is saved as `{"$lambda": {"reads": [...]}}`, which
+        `restore()` refuses on a node that can run again. Else its value is
+        saved; an exception raises UnserializableValueError. Reads of other
+        attributes or of outside state are not recorded: such a value is
+        saved as it is now.
 
         Raises:
             UnserializableNodeError: a coroutine or hook is not registered, or
@@ -964,10 +967,14 @@ class TreeExecutor(Generic[N]):
             UnregisteredTaskError: a task or hook name is not registered.
             UnserializableValueError: a value cannot be decoded; `node` and
                 `slot` say where it is.
-            PendingLambdaError: a node that will still run (pending, ready,
-                running or failed) holds a `{"$lambda": ...}` marker: a lambda
-                that read a node before it finished, which cannot be rebuilt.
-                A subclass of UnserializableValueError.
+            PendingLambdaError: the state can go on (created, running,
+                paused or failed) and a node that can run again (not done,
+                or on a cycle) holds a `{"$lambda": ...}` marker, or any node
+                holds one in its `on_connect` / `on_disconnect` kwargs. Such
+                a lambda cannot be rebuilt. A completed, cancelled or pausing
+                state restores with the markers as placeholders, for
+                inspection; `run()` then refuses them. A subclass of
+                UnserializableValueError.
         """
         _check_on_checkpoint(on_checkpoint)
         _check_structure(state)

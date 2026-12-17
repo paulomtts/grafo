@@ -101,11 +101,11 @@ class UnserializableValueError(Exception):
 
 class PendingLambdaError(UnserializableValueError):
     """
-    Exception raised by `TreeExecutor.restore()` when a node that will still run (status pending, ready, running or failed) holds a `{"$lambda": ...}` marker in its kwargs, its hook kwargs or an `on_before_forward` kwargs.
+    Exception raised by `TreeExecutor.restore()`, for a state that can go on, when a node that can run again (not done, or on a cycle) holds a `{"$lambda": ...}` marker in its kwargs, its hook kwargs or an `on_before_forward` kwargs, or when any node holds one in its `on_connect` / `on_disconnect` kwargs. Also raised by `run()`, `yielding()` and `resume()` before they would run a node that holds one; a node that a hook queues later fails with it.
 
-    A save stores that marker for a lambda that read the output of a node that had not finished yet, so the lambda's value was not known. The lambda itself cannot be saved, so it cannot be rebuilt.
+    A save stores that marker for a lambda that read an output that was not final yet (the node had not finished, or it is on a cycle), so the lambda's value was not known. The lambda itself cannot be saved, so it cannot be rebuilt.
 
-    `reads` holds the uuids of the unfinished nodes the lambda read. `path`, `node` and `slot` say where the marker is.
+    `reads` holds the uuids of the nodes the lambda read. `path`, `node` and `slot` say where the marker is.
     """
 
     def __init__(

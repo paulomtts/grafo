@@ -6,13 +6,15 @@ Encoding of Python values into JSON-safe data and back.
 and a value with no JSON form goes to an optional `Codec` as
 `{"$codec": payload}`. A lambda (any plain Python function, as `Node` calls
 any of them at run time) is called once while the `output` and
-`aggregated_output` reads it makes are recorded:
+`aggregated_output` reads it makes are recorded. A node's output is not
+final when `SaveScope.pending()` says so (not done, or on a cycle); reading it
+then gives a `PendingOutput` proxy that raises on any use.
 
-- it read exactly one node and returned the very object that read gave:
+- it read exactly one node of the tree and returned that read untouched:
   `{"$output_of": uuid}`, decoded as a function that reads that output again;
-- it read a node that is not done (and the rule above does not apply), or it
-  raised after reading one: `{"$lambda": {"reads": [uuid, ...]}}`, the sorted
-  uuids of the unfinished nodes it read. Its value is not known yet;
+- it read an output that is not final, or its owner is on a cycle and it read
+  any node (and the rule above does not apply), also when it raised:
+  `{"$lambda": {"reads": [uuid, ...]}}`. Its value is not known yet;
 - otherwise its result is encoded.
 
 `decode` reverses it.

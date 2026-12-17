@@ -73,17 +73,26 @@ Give every node you save an explicit `uuid=`. `restore()` finds nodes by uuid, a
 
 ### Lambdas in a saved run
 
-A lambda (or any plain `def` function) in a node's `kwargs`, a hook's kwargs or an `on_before_forward` kwargs is not saved as a function. Grafo calls it once at each save, and records each node whose `output` (or `aggregated_output`) it reads. Then:
+A lambda (or any plain `def` function) in a node's `kwargs`, a hook's kwargs or an `on_before_forward` kwargs is not saved as a function. Grafo calls it once at each save, and records each node whose `output` (or `aggregated_output`) it reads.
 
-- **The exact output of one node.** The lambda read one node and returned that node's output object itself, as in `lambda: a.output`. Grafo saves a reference, `{"$output_of": "a"}`. After a restore it is again a function that reads `a.output` when the node runs. This works at any time, also before `a` finishes. (The test is object identity: `lambda: a.output or "none"` also counts when the output is truthy, because it returns the output object itself.)
-- **Every node it read is `done`, or it read none.** Grafo saves the value the lambda returns. A returned `Node` is saved as a reference, for example `router_node=lambda: router`.
-- **It read a node that is not `done`.** Its value is not known yet, so Grafo saves a marker, `{"$lambda": {"reads": ["a"]}}`, with the uuids of the unfinished nodes it read. This is also the case when the lambda raised, for example `a.output.upper()` while `a.output` is still `None`. The save does not fail, and `validate()` does not report it. But `restore()` refuses a marker in a node that will still run (`pending`, `ready`, `running` or `failed`) with `PendingLambdaError`, because the lambda itself was not saved and cannot be rebuilt. A marker in a `done` node is allowed: that node does not run again, and the marker is saved again as it is.
-- **It raised without reading an unfinished node.** The save fails with `UnserializableValueError`, and `validate()` lists it.
+During that call, the output of a node that is not final is not the real value. A node's output is not final when the node is not `done`, or when it lies on a cycle (a cycle can run it again). Reading it gives a stand-in object. The lambda may return the stand-in, but any other use of it raises inside the lambda: a truth test (`a.output and ...`, `if a.output`), an attribute, an item, a comparison, `str()`, arithmetic. The stand-in exists only during the save; your nodes and the saved data never see it. Then:
+
+- **The exact output of one node.** The lambda read one node of the tree and returned its output untouched, as in `lambda: a.output`. Grafo saves a reference, `{"$output_of": "a"}`. After a restore it is again a function that reads `a.output` when the node runs. This works at any time, also before `a` finishes. Grafo cannot see an `is` test, so `lambda: None if a.output is None else a.output` also counts as this form.
+- **Every node it read has a final output, or it read none.** Grafo saves the value the lambda returns. A returned `Node` is saved as a reference, for example `router_node=lambda: router`.
+- **It read an output that is not final.** Its value is not known yet, so Grafo saves a marker, `{"$lambda": {"reads": ["a"]}}`, with the uuids of those nodes. This is also the case when the lambda raised or used the stand-in, for example `a.output.upper()`, or a guard such as `a.output and a.output["x"]`. The save does not fail, and `validate()` does not report it. See below for what `restore()` does with it.
+- **It raised without reading an output that is not final.** The save fails with `UnserializableValueError`, and `validate()` lists it.
 - **It returned another function.** The save fails with `UnserializableValueError`. When the node runs, Grafo calls the lambda once and passes the returned function itself as the value, so there is no value to save.
+
+Some more rules:
+
+- **Nodes outside the tree.** A save stores the nodes reached from the roots (through children) and the nodes that values refer to. A lambda that reads a node outside the tree never adds it to the save: if that node is `done`, Grafo saves the value; if not, it saves a marker.
+- **Cycles.** A node on a cycle runs again, so a value computed from an output now would be wrong later. For a node on a cycle, a lambda that reads any node is saved as a marker unless it is the exact form. In a cycle, only `lambda: other.output` or `connect(..., forward=...)` can be restored.
+- **What `restore()` does with a marker.** When the restored run can go on (its status is `created`, `running`, `paused` or `failed`), `restore()` raises `PendingLambdaError` for a marker in a node that can run again (it is not `done`, or it is on a cycle), and for a marker in the `on_connect` or `on_disconnect` kwargs of any node, because those hooks run whenever a node is connected or disconnected. The lambda itself was not saved, so it cannot be rebuilt. A marker elsewhere in a `done` node is allowed; it is kept as a placeholder that is never called and is saved again as the same marker. A `completed`, `cancelled` or `pausing` run restores with its markers, so you can read its state and `summary()`.
+- **Before a node runs.** `run()`, `yielding()` and `resume()` raise `PendingLambdaError`, before anything changes, if a node they would run still holds a placeholder. If a hook later queues such a node, that node fails with `PendingLambdaError` instead of getting the placeholder as an argument.
 
 Grafo tracks only reads of `output` and `aggregated_output`. If a lambda reads anything else (`a.runs`, another attribute, a global variable, a database), Grafo saves the value it returns at save time, and a restored run uses that saved value. Keeping such values correct is your job.
 
-So, in a run that you want to restore at any point, pass one node's output to another with `connect(..., forward=...)` or with the exact form `lambda: a.output`. A lambda that computes from an output, such as `lambda: a.output.upper()`, can be restored from a save taken after `a` finished. Grafo calls these lambdas at every save, and `on_checkpoint` saves after every node, so keep them free of side effects.
+So, in a run that you want to restore at any point, pass one node's output to another with `connect(..., forward=...)` or with the exact form `lambda: a.output`. A lambda that computes from an output, such as `lambda: a.output.upper()`, can be restored from a save taken after `a` finished, unless a cycle can run `a` or the lambda's node again. Grafo calls these lambdas at every save, and `on_checkpoint` saves after every node, so keep them free of side effects.
 
 ```python
 import asyncio
@@ -458,7 +467,7 @@ asyncio.run(main())
 | `UnserializableValueError` | `snapshot()` meets a value that has no JSON form and there is no codec. The message names the node and the key. |
 | `UnsupportedSchemaError` | `RunState.from_dict()` gets a `schema` other than `grafo.run/1`. |
 | `UnregisteredTaskError` | `restore()` (or `TaskRegistry.get()`) meets a task or hook name that is not registered. |
-| `PendingLambdaError` | `restore()` meets a `{"$lambda": ...}` marker in a node that will still run. See [Lambdas in a saved run](#lambdas-in-a-saved-run). |
+| `PendingLambdaError` | `restore()` meets a `{"$lambda": ...}` marker in a node that can run again (or in `on_connect` / `on_disconnect` kwargs), in a run that can go on; or `run()`, `yielding()` or `resume()` would run a node that holds one. See [Lambdas in a saved run](#lambdas-in-a-saved-run). |
 
 ```python
 import asyncio
@@ -859,8 +868,8 @@ This is `ex.snapshot().to_dict()` for a two-node run that paused at its second n
 - `nodes` maps each uuid to its task name, status, run count, level, timeout, kwargs, output, runtime and hooks.
 - `edges` lists each parent → child link, with the `forward` parameter and the `on_before_forward` hook.
 - `{"$node": "<uuid>"}` stands for a reference to a `Node`. `{"$codec": ...}` holds a value that the codec encoded.
-- `{"$output_of": "<uuid>"}` stands for `lambda: node.output`, and `{"$lambda": {"reads": [...]}}` for a lambda that read nodes before they finished. See [Lambdas in a saved run](#lambdas-in-a-saved-run).
-- A dict whose only key is `$node`, `$codec`, `$output_of` or `$lambda` is reserved: a save refuses such a dict in your own data.
+- `{"$output_of": "<uuid>"}` stands for `lambda: node.output`, and `{"$lambda": {"reads": [...]}}` for a lambda that read outputs that were not final. See [Lambdas in a saved run](#lambdas-in-a-saved-run).
+- A dict whose only key is `$node`, `$codec`, `$output_of` or `$lambda` is reserved: a save refuses such a dict in your own data. Grafo 0.4.0 did not reserve `$output_of` and `$lambda`, so a 0.4.0 save that holds such a dict in your data now restores it as a reference or a marker (or fails to decode it), although the schema is still `grafo.run/1`.
 - All times are UTC ISO 8601 strings that end in `Z`.
 
 ## The Event Log and `summary()`
@@ -947,7 +956,7 @@ asyncio.run(main())
 `ex.validate(codec=None)` checks the tree before any node runs. It raises one `ValidationError` whose `.problems` lists every problem it found:
 
 - a coroutine or hook that is not registered;
-- a kwarg (or a hook kwarg) that cannot be encoded, including a lambda that raises or returns a function. A lambda that reads a node that has not finished is not a problem: it is saved as a marker (see [Lambdas in a saved run](#lambdas-in-a-saved-run));
+- a kwarg (or a hook kwarg) that cannot be encoded, including a lambda that raises or returns a function. A lambda that reads an output that is not final is not a problem: it is saved as a marker (see [Lambdas in a saved run](#lambdas-in-a-saved-run));
 - a forward target that would fail: the child already has a kwarg of that name, or its coroutine has no such parameter.
 
 ```python
@@ -1371,7 +1380,7 @@ Grafo also logs a warning, "Node total has no expected type", for each restored 
 | Node status, run count, level, timeout and runtime | Kept. A node that was `running` comes back as `ready`. |
 | Node results (`output`, `aggregated_output`) and kwargs, including forwarded inputs | Kept, as JSON or through your codec. |
 | A `Node` inside kwargs or hook kwargs | Kept as a reference, and turned back into the restored node. |
-| A lambda (or plain function) in kwargs, hook kwargs or `on_before_forward` kwargs | Not kept as a function. It is called at every save. `lambda: a.output` (the exact output of one node) is kept as a reference and reads the output again after a restore. A lambda whose reads are all `done` nodes keeps its value. A lambda that read a node before it finished is kept as a marker, which `restore()` refuses in a node that will still run. Reads of anything other than `output` and `aggregated_output` are not tracked. See [Lambdas in a saved run](#lambdas-in-a-saved-run). |
+| A lambda (or plain function) in kwargs, hook kwargs or `on_before_forward` kwargs | Not kept as a function. It is called at every save. `lambda: a.output` (the exact output of one node of the tree) is kept as a reference and reads the output again after a restore. A lambda whose reads are all final outputs keeps its value. A lambda that read an output that was not final (the node had not finished, or is on a cycle) is kept as a marker, which `restore()` refuses in a node that can run again; in a cycle only the exact form survives. Reads of anything other than `output` and `aggregated_output` are not tracked. See [Lambdas in a saved run](#lambdas-in-a-saved-run). |
 | Values with no JSON form (datetimes, your own classes) | Kept only with a codec. Without one, `snapshot()` raises `UnserializableValueError`. |
 | Hooks (`on_connect`, `on_disconnect`, `on_before_run`, `on_after_run`, `on_before_forward`) | Kept by registered name, with their kwargs. Unregistered hooks cannot be saved. |
 | Run status, run id, description, event log and `summary()` | Kept. The log keeps growing after `resume()`. |
@@ -1388,7 +1397,8 @@ Grafo also logs a warning, "Node total has no expected type", for each restored 
 | `UnserializableNodeError` from `snapshot()` | `Cannot save node 'plain', coroutine: plain is not registered in the task registry; register it with @grafo.task.` |
 | `UnserializableValueError` from `snapshot()` | `Cannot save node 'dated', kwargs: Cannot encode value at $['when']: type 'datetime' is not JSON; a codec is needed to save it.` |
 | `UnserializableValueError` from `snapshot()`, for a lambda that raised without reading an unfinished node | `Cannot save node 'b', kwargs: Cannot encode value at $['value']: the lambda raised ZeroDivisionError: division by zero` |
-| `PendingLambdaError` from `restore()`, for a lambda saved before the node it read finished | `Cannot restore node 'b', kwargs: the lambda at $['value'] read node(s) 'a' before they finished, so it cannot be rebuilt from a save taken before then. Forward the value with connect(..., forward=...), use the exact form lambda: other.output, or restore a save taken after 'a' finished.` |
+| `PendingLambdaError` from `restore()`, for a lambda saved before the output it read was final | `Cannot restore node 'b', kwargs: the lambda at $['value'] read node(s) 'a' while the value could still change (they had not finished, or a cycle runs them or this node again), so it cannot be rebuilt from this save. Forward the value with connect(..., forward=...), use the exact form lambda: other.output, or restore a save taken after 'a' finished.` |
+| `PendingLambdaError` from `run()`, `yielding()` or `resume()` on a restored run that still holds a placeholder | `Cannot run node 'b', kwargs: the lambda at $['value'] read node(s) 'a' while the value could still change (...)` |
 | A `checkpoint_failed` event (nothing is raised; the run ends `failed`) | `data={"type": "UnserializableNodeError", "message": "Cannot save node 'extra', coroutine: hook_demo_extra is not registered in the task registry; register it with @grafo.task."}` |
 | `ValidationError` from `validate()`, or from `run()`, `yielding()` and `resume()` when `on_checkpoint` is set | `Run 'orders-report' is not valid: 2 problem(s) found.` followed by one line per problem. No node runs. |
 | `UnsupportedSchemaError` from `RunState.from_dict()` | `Unsupported run schema 'grafo.run/2'; expected 'grafo.run/1'.` |
