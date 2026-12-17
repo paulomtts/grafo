@@ -745,6 +745,18 @@ class TreeExecutor(Generic[N]):
             for event in self._events
         ]
 
+    @property
+    def results(self) -> list[Node[N] | Chunk[N]]:
+        """
+        Every result of the whole run, oldest first: the Node of each normal
+        node run that finished, and one `Chunk` per item a yielding node
+        yielded. `run()`, `resume()` and `yielding()` add to the same list and
+        never empty it. Read-only; each read returns a new list, so changing
+        it does not change the executor's list. The Node and Chunk objects
+        are not copied.
+        """
+        return list(self._output)
+
     def _now(self) -> datetime:
         """
         The current time as an aware UTC datetime. The only place the executor
@@ -1446,7 +1458,7 @@ class TreeExecutor(Generic[N]):
         logger.info(
             f"{'|   ' * (base_level - 1) + ('|---' if base_level > 0 else '')}\033[4m\033[90m{self._uuid} complete in {end_time - start_time:.2f} seconds.\033[0m"
         )
-        return self._output
+        return list(self._output)
 
     async def resume(self) -> list[Node[N] | Chunk[N]]:
         """
@@ -1528,7 +1540,7 @@ class TreeExecutor(Generic[N]):
         logger.info(f"Resuming {self._uuid} with {len(ready)} ready node(s)...")
 
         await self.__drive()
-        return self._output
+        return list(self._output)
 
     async def __drive(self) -> None:
         """
