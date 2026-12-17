@@ -1,7 +1,9 @@
 import asyncio
 import inspect
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import (
     Any,
     Generic,
@@ -47,6 +49,35 @@ def safe_execution(func: Callable[..., Any]) -> Callable[..., Any]:
 N = TypeVar("N")
 
 _AUTO_FORWARD_SENTINEL = object()
+
+# ? REASON: a save calls each lambda in kwargs while this holds a list; the
+# `output` and `aggregated_output` getters append (node, value) to it, so the
+# save knows which nodes the lambda read. None outside a save: no cost.
+_output_reads: ContextVar[list[tuple["Node", Any]] | None] = ContextVar(
+    "grafo_output_reads", default=None
+)
+_READ_FAILED = object()  # ? REASON: the value of a read that raised
+
+
+@contextmanager
+def track_output_reads() -> Iterator[list[tuple["Node", Any]]]:
+    """
+    Records, in the yielded list, each `(node, value)` read through
+    `Node.output` or `Node.aggregated_output` inside the block. A read that
+    raised is recorded with a value that is no real output.
+    """
+    reads: list[tuple[Node, Any]] = []
+    token = _output_reads.set(reads)
+    try:
+        yield reads
+    finally:
+        _output_reads.reset(token)
+
+
+def _note_read(node: "Node", value: Any) -> None:
+    reads = _output_reads.get()
+    if reads is not None:
+        reads.append((node, value))
 
 
 class Node(Generic[N]):
@@ -186,17 +217,21 @@ class Node(Generic[N]):
     @property
     def output(self) -> N | None:
         if inspect.isasyncgenfunction(self.coroutine):
+            _note_read(self, _READ_FAILED)
             raise NotAsyncCallableError(
                 "Node contains a yielding coroutine. Use `aggregated_output` instead."
             )
+        _note_read(self, self._output)
         return self._output
 
     @property
     def aggregated_output(self) -> list[N]:
         if not inspect.isasyncgenfunction(self.coroutine):
+            _note_read(self, _READ_FAILED)
             raise NotAsyncCallableError(
                 "Node does not contain a yielding coroutine. Use `output` instead."
             )
+        _note_read(self, self._aggregated_output)
         return self._aggregated_output
 
     def _add_event(self, event: asyncio.Event):

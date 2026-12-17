@@ -12,13 +12,14 @@ from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 from grafo._internal import Metadata, logger
-from grafo._internal.encoding import Codec, decode, encode
+from grafo._internal.encoding import Codec, PendingLambda, decode, encode
 
 from .components import Chunk, Node
 from .errors import (
     ForwardingOverrideError,
     ForwardingParameterError,
     Pause,
+    PendingLambdaError,
     RestoredError,
     RunStatusError,
     UnregisteredTaskError,
@@ -98,15 +99,13 @@ def _save_value(
     value: Any,
     codec: Codec | None,
     found: list[Node],
-    runs_later: bool = False,
 ) -> Any:
     """
     Encodes one value of node `uuid`. Appends each Node met to `found`.
-    `runs_later` is `_runs_later(node)` for kwargs and hook kwargs (see
-    `encode()`). Raises UnserializableValueError naming the node and the slot.
+    Raises UnserializableValueError naming the node and the slot.
     """
     try:
-        return encode(value, codec=codec, found=found, runs_later=runs_later)
+        return encode(value, codec=codec, found=found)
     except UnserializableValueError as exc:
         raise UnserializableValueError(
             f"Cannot save node {uuid!r}, {slot}: {exc}",
@@ -122,7 +121,6 @@ def _save_hook(
     prop: tuple[Callable[..., Any], dict[str, Any] | None] | None,
     codec: Codec | None,
     found: list[Node],
-    runs_later: bool = False,
 ) -> HookState | None:
     """
     Saves one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or None.
@@ -135,9 +133,7 @@ def _save_hook(
         name = HookRegistry.name_of(callback)
     except UnregisteredTaskError as exc:
         raise _unregistered_hook_error(uuid, slot, callback) from exc
-    kwargs = _save_value(
-        uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, runs_later
-    )
+    kwargs = _save_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found)
     return HookState(hook=name, kwargs=kwargs)
 
 
@@ -162,11 +158,10 @@ def _save_node(
         task_name = TaskRegistry.name_of(node.coroutine)
     except UnregisteredTaskError as exc:
         raise _unregistered_task_error(uuid, node.coroutine) from exc
-    later = _runs_later(node)
-    kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found, later)
+    kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found)
     saved_output = _save_value(uuid, "output", _output_of(node), codec, found)
     hooks = {
-        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found, later)
+        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found)
         for slot in _NODE_HOOK_SLOTS
     }
     edges = []
@@ -176,7 +171,7 @@ def _save_node(
         if child.uuid in node._forward_map:
             forward, prop = node._forward_map[child.uuid]
             slot = f"on_before_forward[{child.uuid!r}]"
-            on_before_forward = _save_hook(uuid, slot, prop, codec, found, later)
+            on_before_forward = _save_hook(uuid, slot, prop, codec, found)
         edges.append(
             EdgeState(
                 parent=uuid,
@@ -209,14 +204,13 @@ def _check_value(
     codec: Codec | None,
     found: list[Node],
     problems: list[Exception],
-    runs_later: bool = False,
 ) -> None:
     """
     `_save_value()` that appends its UnserializableValueError to `problems`
     instead of raising. Nodes met before a failing path stay in `found`.
     """
     try:
-        _save_value(uuid, slot, value, codec, found, runs_later)
+        _save_value(uuid, slot, value, codec, found)
     except UnserializableValueError as exc:
         problems.append(exc)
 
@@ -228,7 +222,6 @@ def _check_hook(
     codec: Codec | None,
     found: list[Node],
     problems: list[Exception],
-    runs_later: bool = False,
 ) -> None:
     """
     Checks one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or
@@ -242,9 +235,7 @@ def _check_hook(
         HookRegistry.name_of(callback)
     except UnregisteredTaskError:
         problems.append(_unregistered_hook_error(uuid, slot, callback))
-    _check_value(
-        uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems, runs_later
-    )
+    _check_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems)
 
 
 def _check_forward(
@@ -300,18 +291,17 @@ def _check_node(
         TaskRegistry.name_of(node.coroutine)
     except UnregisteredTaskError:
         problems.append(_unregistered_task_error(uuid, node.coroutine))
-    later = _runs_later(node)
-    _check_value(uuid, "kwargs", node.kwargs, codec, found, problems, later)
+    _check_value(uuid, "kwargs", node.kwargs, codec, found, problems)
     _check_value(uuid, "output", _output_of(node), codec, found, problems)
     for slot in _NODE_HOOK_SLOTS:
-        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems, later)
+        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems)
     for child in node.children:
         target = node._forward_map.get(child.uuid)
         if target is None:
             continue
         name, prop = target
         slot = f"on_before_forward[{child.uuid!r}]"
-        _check_hook(uuid, slot, prop, codec, found, problems, later)
+        _check_hook(uuid, slot, prop, codec, found, problems)
         _check_forward(node, child, name, ran, problems)
 
 
@@ -353,14 +343,22 @@ def _lookup(
 
 
 def _restore_value(
-    uuid: str, slot: str, data: Any, nodes: dict[str, Node], codec: Codec | None
+    uuid: str,
+    slot: str,
+    data: Any,
+    nodes: dict[str, Node],
+    codec: Codec | None,
+    runs_later: bool = False,
 ) -> Any:
     """
     Decodes one saved value of slot `slot` of node `uuid`.
-    Raises UnserializableValueError naming the node and the slot.
+    Raises UnserializableValueError naming the node and the slot, and
+    PendingLambdaError when `runs_later` and the value holds a
+    `{"$lambda": ...}` marker.
     """
+    pending: list[tuple[str, PendingLambda]] = []
     try:
-        return decode(data, nodes=nodes, codec=codec)
+        value = decode(data, nodes=nodes, codec=codec, pending=pending)
     except UnserializableValueError as exc:
         raise UnserializableValueError(
             f"Cannot restore node {uuid!r}, {slot}: {exc}",
@@ -368,6 +366,28 @@ def _restore_value(
             node=uuid,
             slot=slot,
         ) from exc
+    if runs_later and pending:
+        path, marker = pending[0]
+        raise _pending_lambda_error(uuid, slot, path, marker)
+    return value
+
+
+def _pending_lambda_error(
+    uuid: str, slot: str, path: str, marker: PendingLambda
+) -> PendingLambdaError:
+    """The error for a `{"$lambda": ...}` marker in a node that will run."""
+    names = ", ".join(repr(read) for read in marker.reads)
+    return PendingLambdaError(
+        f"Cannot restore node {uuid!r}, {slot}: the lambda at {path} read "
+        f"node(s) {names} before they finished, so it cannot be rebuilt from a "
+        f"save taken before then. Forward the value with "
+        f"connect(..., forward=...), use the exact form "
+        f"`lambda: other.output`, or restore a save taken after {names} finished.",
+        path=path,
+        node=uuid,
+        slot=slot,
+        reads=list(marker.reads),
+    )
 
 
 def _restore_hook(
@@ -376,12 +396,18 @@ def _restore_hook(
     saved: HookState | None,
     nodes: dict[str, Node],
     codec: Codec | None,
+    runs_later: bool = False,
 ) -> tuple[Callable[..., Any], dict[str, Any]] | None:
-    """Rebuilds one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or None."""
+    """
+    Rebuilds one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or
+    None. `runs_later` is passed to `_restore_value()`.
+    """
     if saved is None:
         return None
     callback = _lookup(HookRegistry, uuid, slot, saved.hook)
-    kwargs = _restore_value(uuid, f"{slot}.kwargs", saved.kwargs, nodes, codec)
+    kwargs = _restore_value(
+        uuid, f"{slot}.kwargs", saved.kwargs, nodes, codec, runs_later
+    )
     return (callback, kwargs)
 
 
@@ -427,10 +453,12 @@ def _fill_node(
 ) -> None:
     """
     Pass 2 of `restore()`: decodes the kwargs, the output and the hooks of
-    `node`, in that order. Every node in `nodes` already exists.
+    `node`, in that order. Every node in `nodes` already exists. A node that
+    will run again may hold no `{"$lambda": ...}` marker.
     """
     uuid = node.uuid
-    node.kwargs = _restore_value(uuid, "kwargs", saved.kwargs, nodes, codec)
+    later = _runs_later(node)
+    node.kwargs = _restore_value(uuid, "kwargs", saved.kwargs, nodes, codec, later)
     output = _restore_value(uuid, "output", saved.output, nodes, codec)
     if inspect.isasyncgenfunction(node.coroutine):
         if not isinstance(output, list):
@@ -446,7 +474,7 @@ def _fill_node(
     else:
         node._output = output
     for slot in _NODE_HOOK_SLOTS:
-        hook = _restore_hook(uuid, slot, getattr(saved, slot), nodes, codec)
+        hook = _restore_hook(uuid, slot, getattr(saved, slot), nodes, codec, later)
         setattr(node, slot, hook)
 
 
@@ -460,7 +488,14 @@ def _wire_edge(edge: EdgeState, nodes: dict[str, Node], codec: Codec | None) -> 
     hook = None
     if edge.forward is not None:
         slot = f"on_before_forward[{edge.child!r}]"
-        hook = _restore_hook(edge.parent, slot, edge.on_before_forward, nodes, codec)
+        hook = _restore_hook(
+            edge.parent,
+            slot,
+            edge.on_before_forward,
+            nodes,
+            codec,
+            _runs_later(parent),
+        )
     parent.children.append(child)
     child._add_event(parent._event)
     if edge.forward is not None:
@@ -757,11 +792,16 @@ class TreeExecutor(Generic[N]):
         still running is saved as `ready`. `codec` encodes values that are not
         JSON data; when it is None, the executor's own `codec` is used.
 
-        A lambda (any plain function) in kwargs or hook kwargs is called and
-        its value saved. For a node that has not finished (it runs again on
-        resume), the lambda must return a `Node`; any other value, or an
-        exception, raises UnserializableValueError, because the node would
-        compute that value later. Forward such values with `connect()`.
+        A lambda (any plain function) in kwargs, hook kwargs or
+        `on_before_forward` kwargs is called once, and the nodes whose
+        `output` or `aggregated_output` it reads are recorded. If it read
+        exactly one node and returned that very output object, it is saved
+        as `{"$output_of": uuid}`. Else, if it read a node that is not done
+        (also when it then raised), it is saved as
+        `{"$lambda": {"reads": [...]}}`, which `restore()` refuses on a node
+        that will still run. Else its value is saved; an exception raises
+        UnserializableValueError. Reads of other attributes or of outside
+        state are not recorded: such a value is saved as it is now.
 
         Raises:
             UnserializableNodeError: a coroutine or hook is not registered, or
@@ -818,7 +858,9 @@ class TreeExecutor(Generic[N]):
         `events`) and the child's coroutine accepts it.
 
         Like `snapshot()`, it calls each lambda in a visited node's kwargs or
-        hook kwargs once per call.
+        hook kwargs once per call, and reports what `snapshot()` would raise.
+        A lambda that read a node that has not finished is not a problem: it
+        is saved as a `{"$lambda": ...}` marker, and the run goes on.
 
         It checks the tree as it is when called. It cannot see what the run
         will produce: an output that cannot be encoded, a hook that connects
@@ -889,6 +931,10 @@ class TreeExecutor(Generic[N]):
             UnregisteredTaskError: a task or hook name is not registered.
             UnserializableValueError: a value cannot be decoded; `node` and
                 `slot` say where it is.
+            PendingLambdaError: a node that will still run (pending, ready,
+                running or failed) holds a `{"$lambda": ...}` marker: a lambda
+                that read a node before it finished, which cannot be rebuilt.
+                A subclass of UnserializableValueError.
         """
         _check_on_checkpoint(on_checkpoint)
         _check_structure(state)
