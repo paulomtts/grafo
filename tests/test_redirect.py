@@ -128,7 +128,7 @@ def test_event_callbacks_redirect_sample_runs_and_prints_what_it_says(
     )
     assert result.returncode == 0, result.stderr
     expected = [
-        m.group(1).strip() for m in re.finditer(r"#\s*->\s*(.+)$", code, re.M)
+        m.group(1).strip() for m in re.finditer(r"#\s*->\s*(.+)$", code, re.MULTILINE)
     ]
     printed = [line.strip() for line in result.stdout.splitlines()]
     assert expected, "the sample states no output"

@@ -156,7 +156,14 @@ class Node(Generic[N]):
             )
 
     @staticmethod
-    def _infer_auto_forward_param_name(child: "Node") -> str:
+    def _infer_auto_forward_param_name(
+        child: "Node", already_forwarded: str | None = None
+    ) -> str:
+        """
+        The one parameter of `child` that no kwarg fills. `already_forwarded`
+        is a kwarg name that counts as free: the one an existing edge to
+        `child` forwards into.
+        """
         signature = inspect.signature(child.coroutine)
         eligible_param_names: list[str] = []
         for param_name, param in signature.parameters.items():
@@ -165,7 +172,7 @@ class Node(Generic[N]):
                 inspect.Parameter.KEYWORD_ONLY,
             ):
                 continue
-            if param_name in child.kwargs:
+            if param_name in child.kwargs and param_name != already_forwarded:
                 continue
             eligible_param_names.append(param_name)
 
@@ -259,25 +266,38 @@ class Node(Generic[N]):
         >>> node_a = Node(uuid="nodeA", coroutine=node_a_coroutine)
         >>> node_b = Node(uuid="nodeB", coroutine=node_b_coroutine)
         >>> await node_a.connect(node_b, forward="output", on_before_forward=on_before_forward)
+
+        Connecting a node that is already a child adds no second edge and
+        does not run `on_connect` again, so a hook that runs twice can call
+        it safely. Without `forward` the edge keeps its forward settings;
+        with `forward` they are checked and replaced.
         """
-        self.children.append(child)
-        child._add_event(self._event)
+        known = child in self.children
+        if not known:
+            self.children.append(child)
+            child._add_event(self._event)
         if self.metadata.level + 1 > child.metadata.level:
             child.set_level(self.metadata.level + 1)
-        if self.on_connect:
+        if self.on_connect and not known:
             await self._run_callback(self.on_connect)
 
         if forward is None:
             return
 
+        # ? REASON: the same forward again on an existing edge is not an
+        # override: the kwarg of that name is the one this edge forwarded.
+        current = self._forward_map.get(child.uuid) if known else None
         if forward is Node.AUTO:
-            forward_param_name = Node._infer_auto_forward_param_name(child)
+            forward_param_name = Node._infer_auto_forward_param_name(
+                child, current[0] if current else None
+            )
         elif isinstance(forward, str):
             forward_param_name = forward
         else:
             raise TypeError("forward must be a str, Node.AUTO, or None.")
 
-        if forward_param_name in child.kwargs:
+        same_forward = current is not None and current[0] == forward_param_name
+        if forward_param_name in child.kwargs and not same_forward:
             raise ForwardingOverrideError(
                 f"{self} is trying to forward its output as `{forward_param_name}` to {child} but it already has an argument with that name."
             )
