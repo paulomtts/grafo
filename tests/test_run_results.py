@@ -404,3 +404,29 @@ async def test_restore_of_an_unstarted_run_has_no_results():
     restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
 
     assert restored.results == []
+
+
+# --- review fixes ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_timed_out_yielding_node_keeps_only_the_items_it_yielded():
+    """Items the producer made but the run never yielded before the timeout
+    are not in `aggregated_output`, so restore() does not add them."""
+
+    async def slow() -> AsyncIterator[int]:
+        await asyncio.sleep(0.13)
+        yield 1
+        yield 2
+        yield 3
+
+    TaskRegistry.register("slow", slow)
+    y = Node(slow, uuid="y", timeout=0.125)
+    executor = TreeExecutor(roots=[y])
+    live = await asyncio.wait_for(executor.run(), timeout=3.0)
+    assert executor.status is RunStatus.FAILED
+
+    yielded = [item.output for item in live]
+    assert y._aggregated_output == yielded
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+    assert shape(restored.results) == shape(live)

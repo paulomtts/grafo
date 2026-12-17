@@ -612,7 +612,6 @@ class Node(Generic[N]):
             async def producer() -> None:
                 try:
                     async for result in self.coroutine(**runtime_kwargs):
-                        self._aggregated_output.append(result)
                         await queue.put(result)
                 finally:
                     await queue.put(sentinel)
@@ -634,6 +633,10 @@ class Node(Generic[N]):
                     if item is sentinel:
                         break
                     result = item
+                    # ? REASON: only items the run takes from the queue, so
+                    # aggregated_output always equals the chunks it yielded
+                    # (items still queued at a timeout are dropped).
+                    self._aggregated_output.append(result)
                     self._output = result
                     if not isinstance(result, Chunk):
                         yield Chunk[N](self.uuid, result)
