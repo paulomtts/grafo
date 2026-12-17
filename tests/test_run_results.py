@@ -251,3 +251,160 @@ async def test_resume_keeps_the_chunks_of_a_failed_yielding_run():
         ("chunk", "y", "y-0"),
         ("chunk", "y", "y-1"),
     ]
+
+
+# --- restore() ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_restore_rebuilds_the_list_of_a_finished_run():
+    a = Node(returns("a"), uuid="a", timeout=5)
+    y = Node(counts("y", 2), uuid="y", timeout=5)
+    b = Node(returns("b"), uuid="b", timeout=5)
+    await chain(a, y, b)
+    executor = TreeExecutor(roots=[a])
+    live = await executor.run()
+
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+
+    assert shape(restored.results) == shape(live)
+    a2 = restored.roots[0]
+    assert restored.results[0] is a2
+
+
+@pytest.mark.asyncio
+async def test_restore_then_resume_returns_the_whole_run():
+    state = {"stop": True}
+    a = Node(returns("a"), uuid="a", timeout=5)
+    p = Node(pauses_once("p", state), uuid="p", timeout=5)
+    await chain(a, p)
+    executor = TreeExecutor(roots=[a])
+    await executor.run()
+
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+    assert shape(restored.results) == [("node", "a", "a")]
+
+    state["stop"] = False
+    assert shape(await restored.resume()) == [("node", "a", "a"), ("node", "p", "p")]
+
+
+@pytest.mark.asyncio
+async def test_restore_matches_a_node_that_failed_then_reran():
+    state = {"stop": True}
+    a = Node(returns("a"), uuid="a", timeout=5)
+    f = Node(fails_once("f", state), uuid="f", timeout=5)
+    await chain(a, f)
+    executor = TreeExecutor(roots=[a])
+    await executor.run()
+    state["stop"] = False
+    live = await executor.resume()
+
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+
+    assert shape(restored.results) == shape(live) == [
+        ("node", "a", "a"),
+        ("node", "f", "f"),
+    ]
+
+
+def loops_once(name: str) -> Callable[..., Any]:
+    """Registered as `name`: returns `name`; on its second run it first
+    disconnects `node` from `target`, which ends a two-node cycle."""
+    runs = {"n": 0}
+
+    async def coroutine(node: Node, target: Node) -> str:
+        runs["n"] += 1
+        if runs["n"] == 2:
+            await node.disconnect(target)
+        return name
+
+    TaskRegistry.register(name, coroutine)
+    return coroutine
+
+
+@pytest.mark.asyncio
+async def test_restore_matches_a_node_that_ran_twice():
+    a = Node(returns("a"), uuid="a", timeout=5)
+    b = Node(loops_once("b"), uuid="b", timeout=5)
+    b.kwargs = {"node": b, "target": a}
+    await a.connect(b)
+    await b.connect(a)
+    executor = TreeExecutor(roots=[a])
+    live = await executor.run()
+    assert live == [a, b, a, b]
+
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+
+    assert shape(restored.results) == shape(live)
+    a2, b2, a3, b3 = restored.results
+    assert a2 is a3 is restored.roots[0]
+    assert b2 is b3
+
+
+@pytest.mark.asyncio
+async def test_restore_matches_the_chunks_of_a_failed_yielding_node():
+    state = {"stop": True}
+    a = Node(returns("a"), uuid="a", timeout=5)
+    y = Node(yields_then("y", state, RuntimeError), uuid="y", timeout=5)
+    await chain(a, y)
+    executor = TreeExecutor(roots=[a])
+    live = await executor.run()
+
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+
+    assert shape(restored.results) == shape(live) == [
+        ("node", "a", "a"),
+        ("chunk", "y", "y-0"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_restore_matches_a_paused_node():
+    state = {"stop": True}
+    a = Node(returns("a"), uuid="a", timeout=5)
+    p = Node(pauses_once("p", state), uuid="p", timeout=5)
+    y = Node(yields_then("y", state, Pause), uuid="y", timeout=5)
+    await a.connect(p)
+    executor = TreeExecutor(roots=[a, y])
+    live = await executor.run()
+    assert executor.status is RunStatus.PAUSED
+
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+
+    assert sorted(shape(restored.results)) == sorted(shape(live))
+    assert ("node", "p", None) not in shape(live)
+    assert ("chunk", "y", "y-0") in shape(live)
+
+
+@pytest.mark.asyncio
+async def test_restore_keeps_only_the_last_run_of_a_yielding_node():
+    """The known limit: the saved state holds only the last run's chunks of a
+    node, so the chunks of the failed first run are lost."""
+    state = {"stop": True}
+    y = Node(yields_then("y", state, RuntimeError), uuid="y", timeout=5)
+    executor = TreeExecutor(roots=[y])
+    await executor.run()
+    state["stop"] = False
+    live = await executor.resume()
+
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+
+    assert shape(live) == [
+        ("chunk", "y", "y-0"),
+        ("chunk", "y", "y-0"),
+        ("chunk", "y", "y-1"),
+    ]
+    assert shape(restored.results) == [
+        ("chunk", "y", "y-0"),
+        ("chunk", "y", "y-1"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_restore_of_an_unstarted_run_has_no_results():
+    a = Node(returns("a"), uuid="a", timeout=5)
+    executor = TreeExecutor(roots=[a])
+
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+
+    assert restored.results == []

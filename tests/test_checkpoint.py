@@ -818,7 +818,7 @@ async def test_crash_restore_from_last_call_and_resume():
     assert executor.status is RunStatus.COMPLETED
     assert new == {"b": 1, "c": 1}
     assert [a2.runs, b2.runs, c2.runs] == [1, 1, 1]
-    assert out == [b2, c2]
+    assert out == [a2, b2, c2]  # the whole run: a was restored, b and c ran
     assert [(e.type, e.node) for e in executor.events] == [
         ("run_started", None),
         ("node_started", "a"),
@@ -872,7 +872,7 @@ async def test_crash_save_with_a_running_node_reruns_it():
     assert executor.status is RunStatus.COMPLETED
     assert new == {"x": 1}
     assert [r2.runs, x2.runs, y2.runs] == [1, 2, 1]
-    assert out == [x2]
+    assert out == [r2, y2, x2]  # the whole run: r and y were restored, x ran
     assert_gapless(executor)
 
 

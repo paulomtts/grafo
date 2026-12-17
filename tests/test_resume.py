@@ -765,7 +765,7 @@ async def test_resume_restored_paused_state():
     out = await resume(executor)
 
     assert [a.runs, b.runs, c.runs] == [1, 1, 1]
-    assert out == [b, c]
+    assert out == [a, b, c]  # the whole run: a was restored, b and c ran
     assert executor.status is RunStatus.COMPLETED
     resumed = executor.events[5]
     assert resumed.seq == 6
@@ -902,10 +902,11 @@ async def test_resume_with_no_ready_node_completes():
         ),
     )
     executor = restored(state, TickClock())
+    a, b = executor.roots[0], executor.roots[0].children[0]
 
     out = await resume(executor)
 
-    assert out == []
+    assert out == [a, b]  # nothing ran again; the restored results stay
     assert executor.status is RunStatus.COMPLETED
     assert [e.type for e in executor.events][-2:] == ["resumed", "completed"]
     a = executor.roots[0]
@@ -940,7 +941,7 @@ async def test_resume_restored_failed_run_new_process():
 
     bad2 = executor.roots[0].children[0]
     assert executor.status is RunStatus.COMPLETED
-    assert out == [bad2]
+    assert out == [executor.roots[0], bad2]  # the whole run
     assert bad2.runs == 2
     assert executor.roots[0].runs == 1
     assert len(executor.errors) == 1
@@ -975,7 +976,7 @@ async def test_resume_cut_off_node_runs_again():
 
     out = await resume(executor)
 
-    assert out == [n]
+    assert out == [executor.roots[0], n]  # the whole run
     assert n.runs == 2
     assert executor.roots[0].runs == 1
     assert executor.status is RunStatus.COMPLETED

@@ -585,6 +585,70 @@ def _ready_nodes(roots: list[Node], events: list[Event]) -> list[Node]:
     return ready
 
 
+def _rebuilt_results(nodes: dict[str, Node], events: list[Event]) -> list[Any]:
+    """
+    The run's list of results, worked out by `restore()` from the event log
+    and the restored nodes only. Pure: reads them and changes nothing.
+
+    Walks the events in order. A normal node adds itself at each of its
+    `node_finished` events, as a live run does. The saved state keeps only
+    the chunks of a yielding node's last run, so a yielding node adds them
+    (one `Chunk` per item of `_aggregated_output`) once, at the event that
+    ended that run: its `node_finished` or `node_failed` event, or the
+    `pause_requested` event its `Pause` logged. When no event ended that run
+    (a crash save, or a `Pause` raised while the run was already pausing),
+    they go at the end of the list. The chunks of its earlier runs are lost.
+    """
+    yielding = {
+        uuid
+        for uuid, node in nodes.items()
+        if inspect.isasyncgenfunction(node.coroutine)
+    }
+    last_start: dict[str, int] = {}
+    for event in events:
+        if event.type == "node_started" and event.node in yielding:
+            last_start[event.node] = event.seq
+    # ? REASON: the seq of the event that ended each yielding node's last
+    # run. A node_finished or node_failed wins over a pause_requested, so a
+    # host pause is never taken for a node named "host".
+    ended: dict[str, int] = {}
+    paused: dict[str, int] = {}
+    for event in events:
+        if event.type in ("node_finished", "node_failed"):
+            uuid = event.node
+            target = ended
+        elif event.type == "pause_requested" and event.data is not None:
+            uuid = event.data.get("by")
+            target = paused
+        else:
+            continue
+        if uuid in last_start and event.seq > last_start[uuid]:
+            target.setdefault(uuid, event.seq)
+    place = {**paused, **ended}
+    at_seq = {seq: uuid for uuid, seq in place.items()}
+
+    def chunks(uuid: str) -> list[Any]:
+        return [
+            item if isinstance(item, Chunk) else Chunk(uuid, item)
+            for item in nodes[uuid]._aggregated_output
+        ]
+
+    results: list[Any] = []
+    for event in events:
+        if event.seq in at_seq:
+            results.extend(chunks(at_seq[event.seq]))
+        elif (
+            event.type == "node_finished"
+            and event.node in nodes
+            and event.node not in yielding
+        ):
+            results.append(nodes[event.node])
+    for uuid in last_start:
+        if uuid not in place:
+            results.extend(chunks(uuid))
+    return results
+
+
 def _graph_nodes(roots: list[Node]) -> list[Node]:
     """Every node reached from `roots` through `children`, each once."""
     seen: dict[Node, None] = {}
@@ -973,6 +1037,15 @@ class TreeExecutor(Generic[N]):
         saved with status `running` (a crash save) can be resumed once with
         `resume()`.
 
+        `results` is rebuilt from the event log: the restored Node at each
+        `node_finished` event of a normal node, and one `Chunk` per saved
+        `aggregated_output` item of a yielding node. The saved state keeps
+        only the last run of each node, so a node that ran more than once
+        appears once per `node_finished` event as the same Node showing its
+        latest output, and only the last run's chunks of a yielding node are
+        rebuilt, at the event that ended that run (at the end of the list
+        when no event did, as after a crash). Earlier runs' chunks are lost.
+
         Raises:
             TypeError: `on_checkpoint` is neither None nor callable.
             ValueError: a root or an edge end is not in `state.nodes`.
@@ -1038,6 +1111,7 @@ class TreeExecutor(Generic[N]):
         executor._terminal_logged = any(
             event.type in _TERMINAL_EVENTS for event in executor._events
         )
+        executor._output = _rebuilt_results(nodes, executor._events)
         return executor
 
     def __branch_depth_first_search(

@@ -594,7 +594,7 @@ async def main() -> None:
 
     ex = TreeExecutor.restore(crash_save)
     results = await ex.resume()
-    print([node.uuid for node in results])  # -> ['load']
+    print([node.uuid for node in results])  # -> ['extract', 'load']
     print(ex.status.value)  # -> completed
 
 
