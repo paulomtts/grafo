@@ -64,7 +64,10 @@ The rules:
 
 - Every coroutine and every hook in a tree that you save must be registered.
 - Registering the same function under the same name again does nothing. A name that another function already has, or a second name for one function, raises `ValueError`.
-- A lambda in a node's `kwargs` or a hook's kwargs is not saved as a function. Grafo calls it once when it saves the run and saves the value it returns. A returned `Node` is saved as a reference to that node.
+- A lambda (or any plain `def` function) in a node's `kwargs` or a hook's kwargs is not saved as a function. Grafo calls it when it saves the run:
+    - If the node is `done`, Grafo saves the value the lambda returns.
+    - If the node has not finished (`pending`, `ready`, `running` or `failed`), it runs again after a restore, and the lambda would give a different value then. So the lambda must return a `Node`, which Grafo saves as a reference to that node (for example `router_node=lambda: router`). Any other value makes the save fail with `UnserializableValueError`, and `validate()` lists it. To pass one node's output to another, use `connect(..., forward=...)` instead.
+- Grafo calls these lambdas at every save, and `on_checkpoint` saves after every node. Keep them free of side effects.
 - In a new process, import the modules that hold your tasks and hooks before you restore a run, so their decorators run. A saved name that is not registered makes `restore()` raise `UnregisteredTaskError`.
 
 Give every node you save an explicit `uuid=`. `restore()` finds nodes by uuid, and the default uuid is random, so a tree you build again in a new process would not match the saved one.
@@ -1132,7 +1135,7 @@ Grafo also logs a warning, "Node total has no expected type", for each restored 
 | Node status, run count, level, timeout and runtime | Kept. A node that was `running` comes back as `ready`. |
 | Node results (`output`, `aggregated_output`) and kwargs, including forwarded inputs | Kept, as JSON or through your codec. |
 | A `Node` inside kwargs or hook kwargs | Kept as a reference, and turned back into the restored node. |
-| A lambda in kwargs or hook kwargs | Not kept as a function. It is called once at save time, and its value is kept. |
+| A lambda (or plain function) in kwargs or hook kwargs | Not kept as a function. It is called at every save. For a `done` node its value is kept. For a node that has not finished, only a returned `Node` is kept (as a reference); any other value makes the save fail. |
 | Values with no JSON form (datetimes, your own classes) | Kept only with a codec. Without one, `snapshot()` raises `UnserializableValueError`. |
 | Hooks (`on_connect`, `on_disconnect`, `on_before_run`, `on_after_run`, `on_before_forward`) | Kept by registered name, with their kwargs. Unregistered hooks cannot be saved. |
 | Run status, run id, description, event log and `summary()` | Kept. The log keeps growing after `resume()`. |
@@ -1148,10 +1151,12 @@ Grafo also logs a warning, "Node total has no expected type", for each restored 
 |---|---|
 | `UnserializableNodeError` from `snapshot()` | `Cannot save node 'plain', coroutine: plain is not registered in the task registry; register it with @grafo.task.` |
 | `UnserializableValueError` from `snapshot()` | `Cannot save node 'dated', kwargs: Cannot encode value at $['when']: type 'datetime' is not JSON; a codec is needed to save it.` |
+| `UnserializableValueError` from `snapshot()`, for a lambda of a node that has not finished | `Cannot save node 'b', kwargs: the lambda at $['value'] runs when the node runs, so its value cannot be saved before then; forward the value with connect(..., forward=...) instead.` |
 | `ValidationError` from `validate()`, or from `run()`, `yielding()` and `resume()` when `on_checkpoint` is set | `Run 'orders-report' is not valid: 2 problem(s) found.` followed by one line per problem. No node runs. |
 | `UnsupportedSchemaError` from `RunState.from_dict()` | `Unsupported run schema 'grafo.run/2'; expected 'grafo.run/1'.` |
 | `UnregisteredTaskError` from `restore()` | `Cannot restore node 'ok', coroutine: 'gone' is not registered in the task registry` |
 | `RunStatusError` from `resume()` | `Cannot resume run 'orders-report': its status is 'completed'; only 'failed' and 'paused' runs can be resumed.` |
+| `RunStatusError` from `run()` or `yielding()` on a paused, pausing or running run | `Cannot call run() on run 'orders-report': its status is 'paused'; call resume() to go on from where it stopped.` |
 
 ## A Full Example
 

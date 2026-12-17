@@ -93,14 +93,20 @@ def _output_of(node: Node) -> Any:
 
 
 def _save_value(
-    uuid: str, slot: str, value: Any, codec: Codec | None, found: list[Node]
+    uuid: str,
+    slot: str,
+    value: Any,
+    codec: Codec | None,
+    found: list[Node],
+    runs_later: bool = False,
 ) -> Any:
     """
     Encodes one value of node `uuid`. Appends each Node met to `found`.
-    Raises UnserializableValueError naming the node and the slot.
+    `runs_later` is `_runs_later(node)` for kwargs and hook kwargs (see
+    `encode()`). Raises UnserializableValueError naming the node and the slot.
     """
     try:
-        return encode(value, codec=codec, found=found)
+        return encode(value, codec=codec, found=found, runs_later=runs_later)
     except UnserializableValueError as exc:
         raise UnserializableValueError(
             f"Cannot save node {uuid!r}, {slot}: {exc}",
@@ -116,6 +122,7 @@ def _save_hook(
     prop: tuple[Callable[..., Any], dict[str, Any] | None] | None,
     codec: Codec | None,
     found: list[Node],
+    runs_later: bool = False,
 ) -> HookState | None:
     """
     Saves one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or None.
@@ -128,8 +135,18 @@ def _save_hook(
         name = HookRegistry.name_of(callback)
     except UnregisteredTaskError as exc:
         raise _unregistered_hook_error(uuid, slot, callback) from exc
-    kwargs = _save_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found)
+    kwargs = _save_value(
+        uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, runs_later
+    )
     return HookState(hook=name, kwargs=kwargs)
+
+
+def _runs_later(node: Node) -> bool:
+    """
+    True when `node` has not finished (pending, ready, running or failed), so
+    it runs again on resume and its lambdas would be called again then.
+    """
+    return node.status is not NodeStatus.DONE
 
 
 def _save_node(
@@ -145,10 +162,11 @@ def _save_node(
         task_name = TaskRegistry.name_of(node.coroutine)
     except UnregisteredTaskError as exc:
         raise _unregistered_task_error(uuid, node.coroutine) from exc
-    kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found)
+    later = _runs_later(node)
+    kwargs = _save_value(uuid, "kwargs", node.kwargs, codec, found, later)
     saved_output = _save_value(uuid, "output", _output_of(node), codec, found)
     hooks = {
-        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found)
+        slot: _save_hook(uuid, slot, getattr(node, slot), codec, found, later)
         for slot in _NODE_HOOK_SLOTS
     }
     edges = []
@@ -158,7 +176,7 @@ def _save_node(
         if child.uuid in node._forward_map:
             forward, prop = node._forward_map[child.uuid]
             slot = f"on_before_forward[{child.uuid!r}]"
-            on_before_forward = _save_hook(uuid, slot, prop, codec, found)
+            on_before_forward = _save_hook(uuid, slot, prop, codec, found, later)
         edges.append(
             EdgeState(
                 parent=uuid,
@@ -191,13 +209,14 @@ def _check_value(
     codec: Codec | None,
     found: list[Node],
     problems: list[Exception],
+    runs_later: bool = False,
 ) -> None:
     """
     `_save_value()` that appends its UnserializableValueError to `problems`
     instead of raising. Nodes met before a failing path stay in `found`.
     """
     try:
-        _save_value(uuid, slot, value, codec, found)
+        _save_value(uuid, slot, value, codec, found, runs_later)
     except UnserializableValueError as exc:
         problems.append(exc)
 
@@ -209,6 +228,7 @@ def _check_hook(
     codec: Codec | None,
     found: list[Node],
     problems: list[Exception],
+    runs_later: bool = False,
 ) -> None:
     """
     Checks one `(callback, fixed_kwargs)` hook tuple of node `uuid`, or
@@ -222,7 +242,9 @@ def _check_hook(
         HookRegistry.name_of(callback)
     except UnregisteredTaskError:
         problems.append(_unregistered_hook_error(uuid, slot, callback))
-    _check_value(uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems)
+    _check_value(
+        uuid, f"{slot}.kwargs", fixed_kwargs or {}, codec, found, problems, runs_later
+    )
 
 
 def _check_forward(
@@ -278,17 +300,18 @@ def _check_node(
         TaskRegistry.name_of(node.coroutine)
     except UnregisteredTaskError:
         problems.append(_unregistered_task_error(uuid, node.coroutine))
-    _check_value(uuid, "kwargs", node.kwargs, codec, found, problems)
+    later = _runs_later(node)
+    _check_value(uuid, "kwargs", node.kwargs, codec, found, problems, later)
     _check_value(uuid, "output", _output_of(node), codec, found, problems)
     for slot in _NODE_HOOK_SLOTS:
-        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems)
+        _check_hook(uuid, slot, getattr(node, slot), codec, found, problems, later)
     for child in node.children:
         target = node._forward_map.get(child.uuid)
         if target is None:
             continue
         name, prop = target
         slot = f"on_before_forward[{child.uuid!r}]"
-        _check_hook(uuid, slot, prop, codec, found, problems)
+        _check_hook(uuid, slot, prop, codec, found, problems, later)
         _check_forward(node, child, name, ran, problems)
 
 
@@ -726,6 +749,12 @@ class TreeExecutor(Generic[N]):
         saved node's kwargs, output or hook kwargs refer to. A node that is
         still running is saved as `ready`. `codec` encodes values that are not
         JSON data.
+
+        A lambda (any plain function) in kwargs or hook kwargs is called and
+        its value saved. For a node that has not finished (it runs again on
+        resume), the lambda must return a `Node`; any other value, or an
+        exception, raises UnserializableValueError, because the node would
+        compute that value later. Forward such values with `connect()`.
 
         Raises:
             UnserializableNodeError: a coroutine or hook is not registered, or

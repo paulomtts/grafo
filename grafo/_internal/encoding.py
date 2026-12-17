@@ -3,13 +3,15 @@ Encoding of Python values into JSON-safe data and back.
 
 `encode` turns node kwargs, hook kwargs and outputs into data that
 `json.dumps(..., allow_nan=False)` accepts: a `Node` becomes `{"$node": uuid}`,
-a lambda is called once and its result is encoded, and any other value goes to
-an optional `Codec` as `{"$codec": payload}`. `decode` reverses it.
+a lambda (any plain Python function, as `Node` calls any of them at run time)
+is called once and its result is encoded, and any other value goes to an
+optional `Codec` as `{"$codec": payload}`. `decode` reverses it.
 
 This module is not imported by `grafo._internal` (it imports `grafo.components`,
 which imports `grafo._internal`); import it by its full path.
 """
 
+import inspect
 import math
 import types
 from collections.abc import Mapping
@@ -38,7 +40,26 @@ class Codec(Protocol):
 
 
 def _is_lambda(value: Any) -> bool:
-    return isinstance(value, types.FunctionType) and value.__name__ == "<lambda>"
+    """
+    True for any plain Python function (`types.FunctionType`), named or not,
+    as `Node` calls each one in its kwargs when it runs. An `async def`
+    function is not called: that would only make a coroutine nobody awaits.
+    """
+    return (
+        isinstance(value, types.FunctionType)
+        and not inspect.iscoroutinefunction(value)
+        and not inspect.isasyncgenfunction(value)
+    )
+
+
+def _deferred_lambda_error(value: Any, path: str) -> UnserializableValueError:
+    kind = "lambda" if value.__name__ == "<lambda>" else "function"
+    return UnserializableValueError(
+        f"the {kind} at {path} runs when the node runs, so its value cannot be "
+        f"saved before then; forward the value with connect(..., forward=...) "
+        f"instead.",
+        path=path,
+    )
 
 
 def _is_plain_scalar(value: Any) -> bool:
@@ -52,7 +73,11 @@ def _is_reserved_marker(value: dict[Any, Any]) -> bool:
 
 
 def encode(
-    value: Any, *, codec: Codec | None = None, found: list[Node] | None = None
+    value: Any,
+    *,
+    codec: Codec | None = None,
+    found: list[Node] | None = None,
+    runs_later: bool = False,
 ) -> Any:
     """
     Return a JSON-safe copy of `value`.
@@ -60,10 +85,15 @@ def encode(
     If `found` is a list, each `Node` met while encoding (also one a lambda
     returns) is appended to it, in the order it is met.
 
+    `runs_later=True` is for the kwargs of a node that has not finished (it
+    will run again on resume): a lambda there is still called, but unless it
+    returns a `Node` the value is refused, since the node would compute it
+    later from other values.
+
     :raises UnserializableValueError: if a value cannot be encoded; `err.path`
         names its position, starting at `$`.
     """
-    return _encode(value, _ROOT, codec, set(), found)
+    return _encode(value, _ROOT, codec, set(), found, runs_later)
 
 
 def _encode(
@@ -72,6 +102,7 @@ def _encode(
     codec: Codec | None,
     stack: set[int],
     found: list[Node] | None,
+    runs_later: bool = False,
 ) -> Any:
     if _is_plain_scalar(value):
         return value
@@ -83,18 +114,22 @@ def _encode(
         try:
             result = value()
         except (Exception, Pause) as exc:  # ? REASON: Pause is a BaseException
+            if runs_later:
+                raise _deferred_lambda_error(value, path) from exc
             raise UnserializableValueError(
                 f"Cannot encode value at {path}: the lambda raised "
                 f"{type(exc).__qualname__}: {exc}",
                 path=path,
             ) from exc
+        if runs_later and not isinstance(result, Node):
+            raise _deferred_lambda_error(value, path)
         if _is_lambda(result):
             raise UnserializableValueError(
                 f"Cannot encode value at {path}: the lambda returned a value of "
                 f"type 'function' (another lambda), which is not called again.",
                 path=path,
             )
-        return _encode(result, path, codec, stack, found)
+        return _encode(result, path, codec, stack, found, runs_later)
     if type(value) in (list, tuple, dict):
         if id(value) in stack:
             raise UnserializableValueError(
@@ -105,9 +140,9 @@ def _encode(
         stack.add(id(value))
         try:
             if type(value) is dict:
-                return _encode_dict(value, path, codec, stack, found)
+                return _encode_dict(value, path, codec, stack, found, runs_later)
             return [
-                _encode(item, f"{path}[{index}]", codec, stack, found)
+                _encode(item, f"{path}[{index}]", codec, stack, found, runs_later)
                 for index, item in enumerate(value)
             ]
         finally:
@@ -127,6 +162,7 @@ def _encode_dict(
     codec: Codec | None,
     stack: set[int],
     found: list[Node] | None,
+    runs_later: bool,
 ) -> dict[str, Any]:
     for key in value:
         if type(key) is not str:
@@ -142,7 +178,7 @@ def _encode_dict(
             path=path,
         )
     return {
-        key: _encode(item, f"{path}[{key!r}]", codec, stack, found)
+        key: _encode(item, f"{path}[{key!r}]", codec, stack, found, runs_later)
         for key, item in value.items()
     }
 

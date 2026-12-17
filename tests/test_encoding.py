@@ -215,14 +215,20 @@ async def async_function():
 
 @pytest.mark.parametrize(
     "value",
-    [named_function, async_function, set(), b"x", object(), WHEN],
-    ids=["def", "async-def", "set", "bytes", "object", "datetime"],
+    [async_function, set(), b"x", object(), WHEN],
+    ids=["async-def", "set", "bytes", "object", "datetime"],
 )
 def test_unsupported_value_without_codec_names_its_type(value):
     with pytest.raises(UnserializableValueError, match="codec") as excinfo:
         encode(value)
     assert_error_path(excinfo, "$")
     assert type(value).__qualname__ in str(excinfo.value)
+
+
+def test_named_function_is_called_like_a_lambda():
+    # Node calls any plain function in its kwargs at run time, so encoding
+    # does too (it used to need a codec, like an unsupported value).
+    assert encode({"k": named_function}) == {"k": 1}
 
 
 class Colour(enum.IntEnum):
