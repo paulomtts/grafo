@@ -1,3 +1,9 @@
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .state import RunStatus
+
+
 class SafeExecutionError(Exception):
     """
     Exception raised when a method is called on a running node.
@@ -40,13 +46,73 @@ class UnregisteredTaskError(Exception):
     """
 
 
+class UnserializableNodeError(Exception):
+    """
+    Exception raised when `TreeExecutor.snapshot()` cannot save a node: its coroutine or one of its hooks is not registered, or two different nodes share one uuid.
+
+    `node` is the uuid of the node that cannot be saved (the parent's uuid for a forward hook). `slot` names the part of the node, for example `coroutine`, `on_after_run`, `on_before_forward['b']` or `uuid`.
+    """
+
+    def __init__(self, message: str, *, node: str, slot: str) -> None:
+        super().__init__(message)
+        self.node = node
+        self.slot = slot
+
+
 class UnserializableValueError(Exception):
     """
     Exception raised when a value cannot be encoded to JSON-safe data, or data cannot be decoded back.
 
     `path` names where the value sits inside the top-level value, for example `$['kwargs']['router_node'][1]`.
+    `node` and `slot` are set when `TreeExecutor.snapshot()` raises it: the uuid of the node and the part of the node (for example `kwargs` or `on_after_run.kwargs`) that holds the value. Otherwise they are None.
     """
 
-    def __init__(self, message: str, *, path: str) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str,
+        node: str | None = None,
+        slot: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.path = path
+        self.node = node
+        self.slot = slot
+
+
+class RestoredError(Exception):
+    """
+    Stands for an error loaded from a saved run by `TreeExecutor.restore()`. The original exception object is gone after a save; this keeps what was saved.
+
+    `error_type` is the original exception's class name, for example `ValueError`. `traceback` is the saved traceback text. `str(error)` is the original message.
+    """
+
+    def __init__(self, message: str, *, error_type: str, traceback: str = "") -> None:
+        super().__init__(message)
+        self.error_type = error_type
+        self.traceback = traceback
+
+
+class UnsupportedSchemaError(ValueError):
+    """
+    Exception raised when a saved run's `schema` is missing or is not one this version of grafo reads.
+
+    `schema` holds the value found, or None when the key was missing.
+    """
+
+    def __init__(self, message: str, *, schema: Any) -> None:
+        super().__init__(message)
+        self.schema = schema
+
+
+class RunStatusError(RuntimeError):
+    """
+    Exception raised when a method is called while the run is in a status that does not allow it, for example `TreeExecutor.resume()` on a run that completed.
+
+    `status` holds the run's status at the time of the call.
+    """
+
+    def __init__(self, message: str, *, status: "RunStatus") -> None:
+        super().__init__(message)
+        self.status = status
