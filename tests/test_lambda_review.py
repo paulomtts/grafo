@@ -137,7 +137,7 @@ GUARDS = [
 @pytest.mark.asyncio
 @pytest.mark.parametrize("make_value", GUARDS, ids=["and", "is-none", "if", "if-self"])
 async def test_a_guard_on_an_unfinished_output_is_saved_as_a_marker(make_value):
-    na, nb = await _guarded(make_value)
+    na, _ = await _guarded(make_value)
     executor = TreeExecutor(roots=[na])
 
     before = executor.snapshot()
@@ -153,7 +153,7 @@ async def test_a_guard_on_an_unfinished_output_is_saved_as_a_marker(make_value):
 @pytest.mark.asyncio
 async def test_a_guard_on_an_unfinished_yielding_output_is_saved_as_a_marker():
     y = Node(gen_task, uuid="g", timeout=5)
-    value = lambda: y.aggregated_output and y.aggregated_output[0]  # noqa: E731
+    value = lambda: y.aggregated_output and y.aggregated_output[0]
     b = Node(b_task, uuid="b", timeout=5, kwargs={"value": value})
     await y.connect(b)
 
@@ -195,7 +195,7 @@ async def test_a_lambda_that_catches_the_tracking_error_is_still_a_marker():
         def value() -> Any:
             try:
                 return a.output["x"]
-            except Exception:
+            except Exception:  # noqa: BLE001 - the tracking error
                 return "default"
 
         return value
@@ -393,7 +393,7 @@ async def test_a_completed_run_with_a_marker_on_a_node_that_never_ran():
 
 @pytest.mark.asyncio
 async def test_run_on_a_restored_run_with_placeholders_is_refused_before_it_starts():
-    na, nb = await _guarded(lambda a: lambda: a.output["x"])
+    na, _ = await _guarded(lambda a: lambda: a.output["x"])
     executor = TreeExecutor(roots=[na])
     await executor.stop_tree()
     restored = restore(executor.snapshot())
