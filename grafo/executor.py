@@ -1037,7 +1037,10 @@ class TreeExecutor(Generic[N]):
         `RestoredError`. `on_checkpoint` becomes the new executor's hook; it
         is not stored in `state` and `restore()` never calls it. A state
         saved with status `running` (a crash save) can be resumed once with
-        `resume()`.
+        `resume()`. A state that ended (completed, failed or cancelled)
+        behaves like a live executor whose run ended: `run()` and
+        `yielding()` run no node and return the results unchanged, while
+        `resume()` still runs a failed one again.
 
         `results` is rebuilt from the event log: the restored Node at each
         `node_finished` event of a normal node, and one `Chunk` per saved
@@ -1114,6 +1117,14 @@ class TreeExecutor(Generic[N]):
             event.type in _TERMINAL_EVENTS for event in executor._events
         )
         executor._output = _rebuilt_results(nodes, executor._events)
+        if executor._status in (
+            RunStatus.COMPLETED,
+            RunStatus.FAILED,
+            RunStatus.CANCELLED,
+        ):
+            # ? REASON: as on a live executor whose run ended, a second run()
+            # or yielding() runs no node; resume() clears the flag.
+            executor._stop.set()
         return executor
 
     def __branch_depth_first_search(

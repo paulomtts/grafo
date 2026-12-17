@@ -430,3 +430,80 @@ async def test_timed_out_yielding_node_keeps_only_the_items_it_yielded():
     assert y._aggregated_output == yielded
     restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
     assert shape(restored.results) == shape(live)
+
+
+async def ended_run(fails: bool) -> TreeExecutor:
+    """A run of a -> f that ended COMPLETED, or FAILED when `fails`."""
+    state = {"stop": fails}
+    a = Node(returns("a"), uuid="a", timeout=5)
+    f = Node(fails_once("f", state), uuid="f", timeout=5)
+    await chain(a, f)
+    executor = TreeExecutor(roots=[a])
+    await executor.run()
+    return executor
+
+
+def runs(executor: TreeExecutor) -> list[int]:
+    a = executor.roots[0]
+    return [a.runs, a.children[0].runs]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_run_again_on_a_restored_ended_run_runs_nothing(fails):
+    """Like a live executor whose run ended: a second run() runs no node,
+    appends no event and returns the list unchanged."""
+    executor = await ended_run(fails)
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+    events = restored.events
+    before = restored.results
+
+    live_again = await asyncio.wait_for(executor.run(), timeout=3.0)
+    again = await asyncio.wait_for(restored.run(), timeout=3.0)
+
+    assert shape(again) == shape(before) == shape(live_again)
+    assert restored.events == events
+    assert runs(restored) == runs(executor) == [1, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_yielding_again_on_a_restored_ended_run_runs_nothing(fails):
+    executor = await ended_run(fails)
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+    events = restored.events
+    before = restored.results
+
+    assert shape(await drain(restored)) == shape(before) == shape(await drain(executor))
+    assert restored.events == events
+    assert runs(restored) == runs(executor) == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_run_again_on_a_restored_cancelled_run_matches_the_live_run():
+    a = Node(returns("a"), uuid="a", timeout=5)
+    executor = TreeExecutor(roots=[a])
+    await executor.stop_tree()
+    assert executor.status is RunStatus.CANCELLED
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+
+    assert await asyncio.wait_for(restored.run(), timeout=3.0) == []
+    assert await asyncio.wait_for(executor.run(), timeout=3.0) == []
+    assert [e.type for e in restored.events] == [e.type for e in executor.events]
+    assert restored.roots[0].runs == executor.roots[0].runs == 0
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_restored_failed_run_still_runs():
+    state = {"stop": True}
+    a = Node(returns("a"), uuid="a", timeout=5)
+    f = Node(fails_once("f", state), uuid="f", timeout=5)
+    await chain(a, f)
+    executor = TreeExecutor(roots=[a])
+    await executor.run()
+
+    restored = TreeExecutor.restore(roundtrip(executor.snapshot()))
+    state["stop"] = False
+
+    assert shape(await restored.resume()) == [("node", "a", "a"), ("node", "f", "f")]
+    assert restored.status is RunStatus.COMPLETED
