@@ -799,7 +799,10 @@ class TreeExecutor(Generic[N]):
             coroutine or hook that is not registered registers it under its
             automatic name, `module.qualname` (for example
             `myapp.jobs.fetch_orders`). A function that is already
-            registered keeps its name. A lambda, a function defined inside
+            registered keeps its name. The function must be the object
+            stored at that path in its imported module, so wrappers made
+            with `functools.wraps`, functions made by a factory or in a loop
+            are refused. A lambda, a function defined inside
             another function, a function defined in `__main__`, a bound
             method, a `functools.partial` or a callable object has no
             automatic name: the save raises `UnserializableNodeError` (and
@@ -1146,8 +1149,9 @@ class TreeExecutor(Generic[N]):
         resolves a dotted name from `state`. `auto_register_from` is a list
         of module objects that the caller imported: a name the registries
         do not have is then matched against the automatic names
-        (`module.qualname`) of the plain functions defined in those modules
-        (at module level or in a class body). A match is used for the node
+        (`module.qualname`) of the async functions defined in those modules
+        (at module level or in a class body). Those functions are an
+        allow-list: a changed save can pick any of them for any slot. A match is used for the node
         but not added to the registries; the registries always win.
         Passing `auto_register_from` also turns `auto_register` on for the
         new executor, so its next save registers those functions.
